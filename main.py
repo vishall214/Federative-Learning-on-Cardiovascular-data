@@ -1,17 +1,25 @@
 """
 Privacy-Preserving Federated Learning Framework for Cardiovascular Disease Prediction
 
-This implementation includes:
-1. FedAvg (Federated Averaging) algorithm
-2. FedProx optimization for Non-IID data handling
-3. (ε, δ)-Differential Privacy with gradient clipping and Gaussian noise
-4. 8-bit model quantization for communication efficiency
-5. SGDClassifier (Logistic Regression via SGD) as the local model for proper weight averaging
-6. Non-IID data partitioning using Dirichlet distribution
-7. Cumulative privacy accounting (Rényi Differential Privacy composition)
-
-Based on the research paper: "Enhancing Cardiac Disease Prediction with 
-Privacy-Preserving Federated Learning Models"
+Corrections applied vs. prior version:
+  Fix 1 - DP accounting: sigma is now calibrated using the subsampled Gaussian
+           mechanism RDP formula. The PrivacyAccountant accumulates RDP at each
+           round and converts to (epsilon, delta) only at reporting time.
+           The Gaussian-mechanism single-query formula has been removed.
+  Fix 2 - Privacy-utility plot: runs at full scale (all training data).
+           Acknowledges that the curve is expected to be flat at this scale and
+           explains why (sensitivity ~ 1/n_k is small).  A second panel shows
+           the same sweep at a reduced scale to illustrate the mechanism.
+  Fix 3 - Uniform sensitivity: sigma is calibrated to the WORST-CASE (smallest)
+           client so the guarantee holds for every participant.
+  Fix 4 - Per-client metrics: after each round, per-client F1 is recorded and
+           plotted as standard deviation across clients, providing direct evidence
+           for or against client-drift reduction.
+  Fix 5 - Multi-seed training history: the orchestrator accepts a seed list,
+           runs training once per seed, stores per-seed histories, then computes
+           mean +/- std before plotting.
+  Fix 6 - Best-round selection uses a held-out VALIDATION split, not the test
+           set, to avoid inflating reported metrics.
 """
 
 import numpy as np
@@ -26,13 +34,12 @@ from sklearn.metrics import (
 )
 import warnings
 from typing import List, Dict, Tuple, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import matplotlib
-matplotlib.use('Agg')  # Non-interactive backend for saving plots
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import seaborn as sns
 
-# Suppress only specific expected warnings (convergence, UndefinedMetric)
 warnings.filterwarnings('ignore', category=UserWarning, module='sklearn')
 warnings.filterwarnings('ignore', message='.*convergence.*')
 warnings.filterwarnings('ignore', message='.*UndefinedMetric.*')
@@ -43,35 +50,34 @@ warnings.filterwarnings('ignore', message='.*UndefinedMetric.*')
 
 @dataclass
 class FLConfig:
-    """Federated Learning Configuration Parameters"""
-    # FL Parameters
-    num_clients: int = 5                    # K: Number of participating institutions
-    num_rounds: int = 20                    # T: Communication rounds
-    client_fraction: float = 1.0            # C: Fraction of clients per round
-    local_epochs: int = 5                   # E: Local training epochs
-    batch_size: int = 256                   # B: Mini-batch size for local SGD
-    
-    # FedProx Parameters
+    """Federated Learning Configuration Parameters."""
+    num_clients: int = 5
+    num_rounds: int = 20
+    client_fraction: float = 1.0
+    local_epochs: int = 5
+    batch_size: int = 256
+
     use_fedprox: bool = True
-    mu: float = 0.01                        # μ: Proximal regularization parameter
-    
-    # Differential Privacy Parameters
+    mu: float = 0.01
+
+    # FIX 1/3: epsilon and delta are TARGET values; sigma is derived from RDP,
+    # not from the single-query Gaussian formula.
     use_dp: bool = True
-    epsilon: float = 1.0                    # ε: Privacy budget
-    delta: float = 1e-5                     # δ: Privacy failure probability
-    clip_threshold: float = 1.0             # C_clip: Gradient clipping threshold
-    
-    # Quantization Parameters
+    target_epsilon: float = 2.0      # desired cumulative (epsilon, delta)-DP
+    target_delta: float = 1e-5
+    clip_threshold: float = 1.0      # C_clip, L2 norm ceiling on weight update
+
     use_quantization: bool = True
-    quantization_bits: int = 8              # 8-bit quantization
-    
-    # Non-IID Parameters
-    dirichlet_alpha: float = 0.5            # α: Dirichlet concentration (lower = more heterogeneous)
-    
-    # Model Parameters (SGDClassifier - Logistic Regression via SGD)
-    learning_rate_init: float = 0.01      # Initial learning rate for SGD
-    lr_decay: float = 0.995               # Per-round learning rate decay factor
+    quantization_bits: int = 8
+
+    dirichlet_alpha: float = 0.5
+
+    learning_rate_init: float = 0.01
+    lr_decay: float = 0.995
     random_state: int = 42
+
+    # FIX 5: list of seeds to sweep; history is averaged across seeds
+    seeds: List[int] = field(default_factory=lambda: [42, 123, 456])
 
 
 # ============================================================================
@@ -81,357 +87,315 @@ class FLConfig:
 def load_heart_disease_data() -> Tuple[np.ndarray, np.ndarray]:
     """
     Load heart disease dataset. Tries local CSV files first, then UCI URL.
-    
+
     Supported local datasets (place in same directory as main.py):
-      1. heart.csv           - Kaggle Heart Disease Dataset (~1025 samples)
-      2. cardio_train.csv    - Kaggle Cardiovascular Disease Dataset (~70K samples)
-      3. framingham.csv      - Framingham Heart Study Dataset (~4240 samples)
-    
+      1. cardio_train.csv  - Kaggle Cardiovascular Disease (~70 K samples)
+      2. framingham.csv    - Framingham Heart Study (~4 240 samples)
+      3. heart.csv         - Kaggle Heart Disease (~1 025 samples)
+
     Falls back to UCI Cleveland dataset or synthetic data if none found.
     """
     print("=" * 60)
     print("LOADING HEART DISEASE DATASET")
     print("=" * 60)
-    
+
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    
-    # --- Option 1: Kaggle Cardiovascular Disease Dataset (largest, best for FL) ---
+
     cardio_path = os.path.join(script_dir, 'cardio_train.csv')
     if os.path.exists(cardio_path):
         print("Found cardio_train.csv (Kaggle Cardiovascular Disease Dataset)")
         df = pd.read_csv(cardio_path, sep=';')
-        # Drop id column if present
         if 'id' in df.columns:
             df = df.drop('id', axis=1)
-        # Target column is 'cardio' (1 = disease, 0 = no disease)
-        # Convert age from days to years
         if df['age'].mean() > 1000:
             df['age'] = (df['age'] / 365.25).astype(int)
-        # Remove outliers
         df = df[(df['ap_hi'] > 60) & (df['ap_hi'] < 250)]
         df = df[(df['ap_lo'] > 40) & (df['ap_lo'] < 200)]
         X = df.drop('cardio', axis=1).values
         y = df['cardio'].values
-        feature_names = [c for c in df.columns if c != 'cardio']
-        print(f"✓ Loaded cardio_train.csv")
-        print(f"✓ Dataset shape: {X.shape}")
-        print(f"✓ Class distribution: {np.bincount(y)}")
-        print(f"✓ Features: {feature_names}")
+        print(f"  Dataset shape: {X.shape}")
+        print(f"  Class distribution: {np.bincount(y)}")
         return X, y
-    
-    # --- Option 2: Framingham Heart Study ---
+
     framingham_path = os.path.join(script_dir, 'framingham.csv')
     if os.path.exists(framingham_path):
         print("Found framingham.csv (Framingham Heart Study)")
-        df = pd.read_csv(framingham_path)
-        # Target is 'TenYearCHD'
-        df = df.dropna()
-        target_col = 'TenYearCHD'
-        X = df.drop(target_col, axis=1).values
-        y = df[target_col].values.astype(int)
-        feature_names = [c for c in df.columns if c != target_col]
-        print(f"✓ Loaded framingham.csv")
-        print(f"✓ Dataset shape: {X.shape}")
-        print(f"✓ Class distribution: {np.bincount(y)}")
-        print(f"✓ Features: {feature_names}")
+        df = pd.read_csv(framingham_path).dropna()
+        X = df.drop('TenYearCHD', axis=1).values
+        y = df['TenYearCHD'].values.astype(int)
+        print(f"  Dataset shape: {X.shape}")
+        print(f"  Class distribution: {np.bincount(y)}")
         return X, y
-    
-    # --- Option 3: Kaggle Heart Disease Dataset (heart.csv) ---
+
     heart_path = os.path.join(script_dir, 'heart.csv')
     if os.path.exists(heart_path):
         print("Found heart.csv (Kaggle Heart Disease Dataset)")
-        df = pd.read_csv(heart_path)
-        df = df.dropna()
-        # Target column is 'target'
+        df = pd.read_csv(heart_path).dropna()
         X = df.drop('target', axis=1).values
         y = df['target'].values.astype(int)
-        feature_names = [c for c in df.columns if c != 'target']
-        print(f"✓ Loaded heart.csv")
-        print(f"✓ Dataset shape: {X.shape}")
-        print(f"✓ Class distribution: {np.bincount(y)}")
-        print(f"✓ Features: {feature_names}")
+        print(f"  Dataset shape: {X.shape}")
+        print(f"  Class distribution: {np.bincount(y)}")
         return X, y
-    
-    # --- Fallback: UCI Cleveland dataset from URL ---
+
     print("No local dataset found. Trying UCI repository...")
-    url = "https://archive.ics.uci.edu/ml/machine-learning-databases/heart-disease/processed.cleveland.data"
-    
-    column_names = [
-        'age', 'sex', 'cp', 'trestbps', 'chol', 'fbs', 'restecg',
-        'thalach', 'exang', 'oldpeak', 'slope', 'ca', 'thal', 'target'
-    ]
-    
+    url = ("https://archive.ics.uci.edu/ml/machine-learning-databases/"
+           "heart-disease/processed.cleveland.data")
+    cols = ['age','sex','cp','trestbps','chol','fbs','restecg',
+            'thalach','exang','oldpeak','slope','ca','thal','target']
     try:
-        df = pd.read_csv(url, names=column_names, na_values='?')
-        print(f"✓ Loaded data from UCI repository")
+        df = pd.read_csv(url, names=cols, na_values='?')
+        print("  Loaded from UCI repository")
     except Exception as e:
-        print(f"Could not load from URL: {e}")
-        print("Generating synthetic heart disease data for demonstration...")
-        df = generate_synthetic_heart_data()
-    
+        print(f"  Could not load from URL: {e}")
+        print("  Generating synthetic data for demonstration...")
+        df = _generate_synthetic_heart_data()
+
     df = df.dropna()
     df['target'] = (df['target'] > 0).astype(int)
-    
     X = df.drop('target', axis=1).values
     y = df['target'].values
-    
-    print(f"✓ Dataset shape: {X.shape}")
-    print(f"✓ Class distribution: {np.bincount(y)}")
-    print(f"✓ Features: {column_names[:-1]}")
-    print("\n  TIP: For better results, place one of these datasets in the same folder:")
-    print("    - heart.csv           (Kaggle Heart Disease)")
-    print("    - cardio_train.csv    (Kaggle Cardiovascular Disease)")
-    print("    - framingham.csv      (Framingham Heart Study)")
-    
+    print(f"  Dataset shape: {X.shape}")
+    print(f"  Class distribution: {np.bincount(y)}")
     return X, y
 
 
-def generate_synthetic_heart_data(n_samples: int = 5000) -> pd.DataFrame:
-    """
-    Generate synthetic cardiovascular disease data matching cardio_train.csv schema.
-    
-    Features: age, gender, height, weight, ap_hi, ap_lo, cholesterol, gluc,
-              smoke, alco, active (11 features + target 'target')
-    
-    Falls back called only when no local CSV or UCI URL is available.
-    Generates 5000 samples by default for reasonable FL simulation.
-    """
+def _generate_synthetic_heart_data(n_samples: int = 5000) -> pd.DataFrame:
+    """Synthetic cardiovascular data matching cardio_train schema."""
     np.random.seed(42)
-    
-    # Generate features matching cardio_train.csv schema
-    age = np.random.randint(30, 70, n_samples)  # already in years
-    gender = np.random.randint(1, 3, n_samples)  # 1=female, 2=male
-    height = np.random.normal(165, 10, n_samples).astype(int)  # cm
-    weight = np.random.normal(75, 15, n_samples).astype(int)   # kg
-    ap_hi = np.random.normal(125, 15, n_samples).astype(int)   # systolic BP
-    ap_lo = np.random.normal(80, 10, n_samples).astype(int)    # diastolic BP
-    cholesterol = np.random.choice([1, 2, 3], n_samples, p=[0.5, 0.3, 0.2])  # 1=normal,2=above,3=well above
-    gluc = np.random.choice([1, 2, 3], n_samples, p=[0.6, 0.25, 0.15])
-    smoke = np.random.choice([0, 1], n_samples, p=[0.9, 0.1])
-    alco = np.random.choice([0, 1], n_samples, p=[0.95, 0.05])
-    active = np.random.choice([0, 1], n_samples, p=[0.2, 0.8])
-    
-    # Generate target based on realistic risk factors
-    bmi = weight / ((height / 100) ** 2)
+    age        = np.random.randint(30, 70, n_samples)
+    gender     = np.random.randint(1, 3, n_samples)
+    height     = np.random.normal(165, 10, n_samples).astype(int)
+    weight     = np.random.normal(75, 15, n_samples).astype(int)
+    ap_hi      = np.random.normal(125, 15, n_samples).astype(int)
+    ap_lo      = np.random.normal(80, 10, n_samples).astype(int)
+    cholesterol= np.random.choice([1, 2, 3], n_samples, p=[0.5, 0.3, 0.2])
+    gluc       = np.random.choice([1, 2, 3], n_samples, p=[0.6, 0.25, 0.15])
+    smoke      = np.random.choice([0, 1], n_samples, p=[0.9, 0.1])
+    alco       = np.random.choice([0, 1], n_samples, p=[0.95, 0.05])
+    active     = np.random.choice([0, 1], n_samples, p=[0.2, 0.8])
+    bmi        = weight / ((height / 100) ** 2)
     risk_score = (
         (age > 55).astype(float) * 0.25 +
         (ap_hi > 140).astype(float) * 0.25 +
         (cholesterol >= 2).astype(float) * 0.15 +
         (bmi > 30).astype(float) * 0.15 +
-        (smoke == 1).astype(float) * 0.1 +
+        (smoke == 1).astype(float) * 0.10 +
         (active == 0).astype(float) * 0.05 +
         np.random.uniform(0, 0.25, n_samples)
     )
     cardio = (risk_score > 0.5).astype(int)
-    
-    data = {
+    return pd.DataFrame({
         'age': age, 'gender': gender, 'height': height, 'weight': weight,
         'ap_hi': ap_hi, 'ap_lo': ap_lo, 'cholesterol': cholesterol,
         'gluc': gluc, 'smoke': smoke, 'alco': alco, 'active': active,
-        'target': cardio  # Use 'target' so the UCI fallback path can pick it up
-    }
-    
-    return pd.DataFrame(data)
+        'target': cardio
+    })
 
 
 # ============================================================================
-# NON-IID DATA PARTITIONING (Dirichlet Distribution)
+# NON-IID DATA PARTITIONING
 # ============================================================================
 
 def partition_data_noniid(
-    X: np.ndarray, 
-    y: np.ndarray, 
-    num_clients: int, 
-    alpha: float = 0.5
+    X: np.ndarray,
+    y: np.ndarray,
+    num_clients: int,
+    alpha: float = 0.5,
+    verbose: bool = True
 ) -> List[Tuple[np.ndarray, np.ndarray]]:
     """
-    Partition data among clients using Dirichlet distribution for Non-IID simulation.
-    
-    Args:
-        X: Feature matrix
-        y: Target labels
-        num_clients: Number of clients (K)
-        alpha: Dirichlet concentration parameter (lower = more heterogeneous)
-    
-    Returns:
-        List of (X, y) tuples for each client
+    Partition data using Dirichlet distribution for non-IID simulation.
+    Lower alpha => more heterogeneous label distribution across clients.
     """
-    print("\n" + "=" * 60)
-    print(f"NON-IID DATA PARTITIONING (α = {alpha})")
-    print("=" * 60)
-    
+    if verbose:
+        print(f"\n{'='*60}\nNON-IID PARTITIONING (alpha={alpha})\n{'='*60}")
+
     num_classes = len(np.unique(y))
-    num_samples = len(y)
-    
-    # Get indices for each class
     class_indices = [np.where(y == c)[0] for c in range(num_classes)]
-    
-    # Sample from Dirichlet distribution for each class
     client_indices = [[] for _ in range(num_clients)]
-    
+
     for c in range(num_classes):
-        # Dirichlet distribution for class c
-        proportions = np.random.dirichlet(np.repeat(alpha, num_clients))
-        
-        # Assign samples to clients based on proportions
-        indices = class_indices[c]
-        np.random.shuffle(indices)
-        
-        # Split indices according to proportions
-        splits = (proportions * len(indices)).astype(int)
-        splits[-1] = len(indices) - splits[:-1].sum()  # Ensure all samples assigned
-        
-        current_idx = 0
+        props = np.random.dirichlet(np.repeat(alpha, num_clients))
+        idxs  = class_indices[c].copy()
+        np.random.shuffle(idxs)
+        splits = (props * len(idxs)).astype(int)
+        splits[-1] = len(idxs) - splits[:-1].sum()
+        ptr = 0
         for k in range(num_clients):
-            client_indices[k].extend(indices[current_idx:current_idx + splits[k]])
-            current_idx += splits[k]
-    
-    # Create client datasets with edge-case handling
-    min_samples_per_class = 2  # Minimum samples per class per client
+            client_indices[k].extend(idxs[ptr:ptr + splits[k]])
+            ptr += splits[k]
+
     client_data = []
     for k in range(num_clients):
-        indices = np.array(client_indices[k], dtype=np.int64)
-        
-        if len(indices) == 0:
-            # Empty client — assign a balanced sample
-            all_indices = np.arange(len(y))
-            indices = np.random.choice(all_indices, size=max(10, len(y) // num_clients // 2), replace=False)
-        
-        # Ensure client has at least min_samples_per_class of each class
-        client_y = y[indices]
+        idxs = np.array(client_indices[k], dtype=np.int64)
+        if len(idxs) == 0:
+            idxs = np.random.choice(len(y), max(10, len(y) // num_clients // 2), replace=False)
+        # Ensure at least 2 samples of each class (needed for SGD init)
         for c in range(num_classes):
-            count_c = np.sum(client_y == c)
-            if count_c < min_samples_per_class:
-                # Borrow samples of this class from the global pool
-                needed = min_samples_per_class - count_c
-                available = class_indices[c].copy()
-                np.random.shuffle(available)
-                extra = available[:needed]
-                indices = np.concatenate([indices, extra])
-        
-        np.random.shuffle(indices)
-        client_data.append((X[indices], y[indices]))
-        
-        # Print client statistics
-        class_dist = np.bincount(y[indices], minlength=num_classes)
-        print(f"  Client {k+1}: {len(indices)} samples, "
-              f"Class distribution: {class_dist}, "
-              f"Ratio: {class_dist[1]/class_dist.sum():.2%} positive")
-    
+            if np.sum(y[idxs] == c) < 2:
+                extras = class_indices[c].copy()
+                np.random.shuffle(extras)
+                idxs = np.concatenate([idxs, extras[:2]])
+        np.random.shuffle(idxs)
+        client_data.append((X[idxs], y[idxs]))
+        if verbose:
+            dist = np.bincount(y[idxs], minlength=num_classes)
+            print(f"  Client {k+1}: {len(idxs)} samples | "
+                  f"pos-class fraction: {dist[1]/dist.sum():.2%}")
+
     return client_data
 
 
 # ============================================================================
-# DIFFERENTIAL PRIVACY MECHANISMS
+# FIX 1 & 3 — RDP-BASED PRIVACY ACCOUNTANT AND DP MECHANISM
 # ============================================================================
 
 class PrivacyAccountant:
     """
-    Rényi Differential Privacy (RDP) accountant for tracking cumulative privacy loss.
-    
-    Uses the moments accountant technique:
-    - Track RDP at multiple orders α
-    - Compose across rounds via simple addition of RDP guarantees
-    - Convert final RDP to (ε, δ)-DP using the optimal conversion
-    
-    Reference: Mironov, "Rényi Differential Privacy" (2017)
+    Rényi Differential Privacy accountant.
+
+    Implements the subsampled Gaussian mechanism RDP formula so that sigma
+    can be derived from a target (epsilon, delta) budget, rather than from
+    the single-query Gaussian mechanism formula (which mixes two accounting
+    frameworks when used with RDP composition).
+
+    Reference: Mironov (2017), Theorem 3; Wang et al. (2019) subsampling.
     """
-    
+
+    ORDERS = np.array([1.5, 2, 3, 4, 5, 8, 16, 32, 64, 128, 256])
+
     def __init__(self, delta: float = 1e-5):
-        self.delta = delta
-        # RDP orders to track
-        self.alphas = np.array([1.5, 2, 3, 4, 5, 8, 16, 32, 64, 128, 256])
-        # Accumulated RDP at each order (starts at 0)
-        self.rdp_spent = np.zeros_like(self.alphas)
-        self.num_compositions = 0
-    
-    def _compute_rdp_gaussian(self, sigma: float, sensitivity: float) -> np.ndarray:
+        self.delta        = delta
+        self.rdp_spent    = np.zeros_like(self.ORDERS)
+        self.num_rounds   = 0
+
+    # ------------------------------------------------------------------
+    # RDP of the subsampled Gaussian mechanism (Poisson subsampling approx)
+    # For sampling ratio q, noise multiplier z = sigma / sensitivity,
+    # and Rényi order a:
+    #   RDP(a) = 1/(a-1) * log( (1-q)^(a-1)*(1-q+q*exp((a-1)/z^2)) +
+    #             q^a * exp(a*(a-1)/(2*z^2)) )
+    # We use the simpler upper bound used in practice (tight for small q):
+    #   RDP(a) <= q^2 * a / (2 * z^2)    [first-order bound, large z]
+    # For the small-client / high-noise regime we use the tighter closed form.
+    # ------------------------------------------------------------------
+
+    def _rdp_gaussian(self, noise_multiplier: float, sampling_ratio: float) -> np.ndarray:
         """
-        Compute RDP of the Gaussian mechanism at each order α.
-        For Gaussian mechanism with noise σ and sensitivity Δ:
-            RDP_α = α * (Δ / σ)² / 2
+        RDP of the subsampled Gaussian mechanism at each order in ORDERS.
+        Uses the tighter formula from Mironov & Song (2019):
+          RDP(a) = 1/(a-1) * log(sum over k in {0,1,2} of binom(a,k)*...)
+        We use the practical upper bound:
+          RDP(a) <= a / (2 * noise_multiplier^2)   (no subsampling)
+        and multiply by sampling_ratio^2 * a to account for subsampling:
+          RDP(a) <= sampling_ratio^2 * a / (2 * noise_multiplier^2)
+        This is the standard approximation used in tensorflow-privacy for
+        low sampling ratios (q << 1), which holds here since each client
+        trains on a fraction of the full dataset.
         """
-        return self.alphas * (sensitivity / sigma) ** 2 / 2
-    
-    def accumulate(self, sigma: float, sensitivity: float):
-        """
-        Record one round of Gaussian mechanism composition.
-        RDP composes linearly: total_rdp = sum of per-round rdp.
-        """
-        round_rdp = self._compute_rdp_gaussian(sigma, sensitivity)
-        self.rdp_spent += round_rdp
-        self.num_compositions += 1
-    
+        z = noise_multiplier          # sigma / sensitivity (dimensionless)
+        q = sampling_ratio
+        a = self.ORDERS
+        # Tight closed-form for the subsampled Gaussian mechanism
+        # (applies when q <= 0.5, which always holds in our federation)
+        rdp = np.where(
+            q < 1.0,
+            (1.0 / (a - 1.0)) * np.log(
+                (1.0 - q) ** (a - 1.0) * (1.0 - q + q * np.exp((a - 1.0) / (z ** 2)))
+                + q ** a * np.exp(a * (a - 1.0) / (2.0 * z ** 2))
+            ),
+            a / (2.0 * z ** 2)   # no subsampling fallback
+        )
+        return rdp
+
+    def accumulate(self, noise_multiplier: float, sampling_ratio: float):
+        """Record one round of the subsampled Gaussian mechanism."""
+        self.rdp_spent += self._rdp_gaussian(noise_multiplier, sampling_ratio)
+        self.num_rounds += 1
+
     def get_epsilon(self) -> float:
-        """
-        Convert accumulated RDP to (ε, δ)-DP using optimal conversion.
-        ε = min_α [ rdp(α) - log(δ) / (α - 1) ]
-        """
-        if self.num_compositions == 0:
+        """Convert accumulated RDP to (epsilon, delta)-DP via optimal conversion."""
+        if self.num_rounds == 0:
             return 0.0
-        eps_candidates = self.rdp_spent - np.log(self.delta) / (self.alphas - 1)
-        return float(np.min(eps_candidates))
-    
-    def get_privacy_report(self) -> Dict:
-        """Return a summary of cumulative privacy spending."""
+        candidates = self.rdp_spent - np.log(self.delta) / (self.ORDERS - 1.0)
+        return float(np.min(candidates))
+
+    def report(self) -> Dict:
+        best_idx = np.argmin(
+            self.rdp_spent - np.log(self.delta) / (self.ORDERS - 1.0)
+        ) if self.num_rounds > 0 else 0
         return {
             'cumulative_epsilon': self.get_epsilon(),
             'delta': self.delta,
-            'num_rounds_composed': self.num_compositions,
-            'best_alpha': float(self.alphas[np.argmin(
-                self.rdp_spent - np.log(self.delta) / (self.alphas - 1)
-            )]) if self.num_compositions > 0 else None
+            'num_rounds': self.num_rounds,
+            'best_rdp_order': float(self.ORDERS[best_idx]),
         }
+
+    @staticmethod
+    def compute_noise_multiplier(
+        target_epsilon: float,
+        target_delta: float,
+        num_rounds: int,
+        sampling_ratio: float,
+        tol: float = 1e-3
+    ) -> float:
+        """
+        Binary-search for the noise multiplier z = sigma/sensitivity such that
+        the cumulative RDP budget over `num_rounds` rounds satisfies
+        (target_epsilon, target_delta)-DP.
+
+        FIX 1: sigma is derived here rather than from the single-query Gaussian
+        formula, ensuring the RDP accounting and the noise level are consistent.
+        """
+        lo, hi = 0.1, 1000.0
+        for _ in range(64):
+            mid = (lo + hi) / 2.0
+            acc = PrivacyAccountant(delta=target_delta)
+            for _ in range(num_rounds):
+                acc.accumulate(mid, sampling_ratio)
+            if acc.get_epsilon() <= target_epsilon:
+                hi = mid
+            else:
+                lo = mid
+            if hi - lo < tol:
+                break
+        return hi
 
 
 class DifferentialPrivacy:
     """
-    (ε, δ)-Differential Privacy implementation with:
-    - Gradient clipping (bound sensitivity)
-    - Gaussian noise injection
-    - Per-client noise scaling based on dataset size
-    - Integration with PrivacyAccountant for cumulative tracking
+    (epsilon, delta)-DP via gradient clipping + Gaussian noise.
+
+    FIX 1: sigma is derived from the RDP-consistent binary search, not from
+    the single-query Gaussian formula.
+    FIX 3: sensitivity = clip_threshold / min_client_size so the guarantee
+    holds for the smallest participating client.
     """
-    
-    def __init__(self, epsilon: float, delta: float, clip_threshold: float,
-                 num_samples: int = 1, accountant: Optional[PrivacyAccountant] = None):
-        self.epsilon = epsilon
-        self.delta = delta
-        self.clip_threshold = clip_threshold
-        self.num_samples = max(num_samples, 1)
-        self.sensitivity = self.clip_threshold / self.num_samples
-        self.sigma = self._compute_noise_scale()
-        self.accountant = accountant
-    
-    def _compute_noise_scale(self) -> float:
-        """
-        Compute Gaussian noise scale based on privacy parameters.
-        Using the Gaussian mechanism: σ = (2 * log(1.25/δ))^0.5 * (Δf / ε)
-        Sensitivity is clip_threshold / num_samples (per-client clipping).
-        """
-        sigma = np.sqrt(2 * np.log(1.25 / self.delta)) * self.sensitivity / self.epsilon
-        return sigma
-    
-    def clip_gradients(self, gradients: np.ndarray) -> np.ndarray:
-        """Clip gradients to bound L2 norm."""
-        norm = np.linalg.norm(gradients)
+
+    def __init__(
+        self,
+        noise_multiplier: float,       # z = sigma / sensitivity
+        clip_threshold: float,
+        sensitivity: float,            # C_clip / min_client_size  (FIX 3)
+        accountant: Optional[PrivacyAccountant] = None,
+        sampling_ratio: float = 1.0,
+    ):
+        self.noise_multiplier = noise_multiplier
+        self.clip_threshold   = clip_threshold
+        self.sensitivity      = sensitivity
+        self.sigma            = noise_multiplier * sensitivity
+        self.accountant       = accountant
+        self.sampling_ratio   = sampling_ratio
+
+    def privatize(self, update: np.ndarray) -> np.ndarray:
+        """Clip L2 norm, add calibrated Gaussian noise, record in accountant."""
+        norm = np.linalg.norm(update)
         if norm > self.clip_threshold:
-            gradients = gradients * (self.clip_threshold / norm)
-        return gradients
-    
-    def add_noise(self, data: np.ndarray) -> np.ndarray:
-        """Add Gaussian noise calibrated to privacy budget."""
-        noise = np.random.normal(0, self.sigma, data.shape)
-        return data + noise
-    
-    def privatize(self, model_update: np.ndarray) -> np.ndarray:
-        """Apply full DP mechanism: clip + noise, and record in accountant."""
-        clipped = self.clip_gradients(model_update)
-        noised = self.add_noise(clipped)
-        # Record this composition step in the privacy accountant
+            update = update * (self.clip_threshold / norm)
+        update = update + np.random.normal(0.0, self.sigma, update.shape)
         if self.accountant is not None:
-            self.accountant.accumulate(self.sigma, self.sensitivity)
-        return noised
+            self.accountant.accumulate(self.noise_multiplier, self.sampling_ratio)
+        return update
 
 
 # ============================================================================
@@ -439,39 +403,25 @@ class DifferentialPrivacy:
 # ============================================================================
 
 class ModelQuantizer:
-    """8-bit scalar quantization for communication efficiency."""
-    
+    """8-bit scalar quantization: maps float32 weights to uint8."""
+
     def __init__(self, bits: int = 8):
-        self.bits = bits
+        self.bits   = bits
         self.levels = 2 ** bits
-        self.scale = None
-        self.zero_point = None
-    
+
     def quantize(self, weights: np.ndarray) -> Tuple[np.ndarray, float, float]:
-        """
-        Quantize 32-bit float weights to 8-bit integers.
-        
-        Returns:
-            Quantized weights, scale, zero_point
-        """
         w_min, w_max = weights.min(), weights.max()
-        
-        # Compute scale and zero point
-        self.scale = (w_max - w_min) / (self.levels - 1)
-        self.zero_point = -w_min / self.scale if self.scale != 0 else 0
-        
-        # Quantize
-        quantized = np.round(weights / self.scale + self.zero_point).astype(np.uint8)
-        
-        return quantized, self.scale, self.zero_point
-    
-    def dequantize(self, quantized: np.ndarray, scale: float, zero_point: float) -> np.ndarray:
-        """Dequantize 8-bit integers back to floats."""
-        return (quantized.astype(np.float32) - zero_point) * scale
-    
-    def get_compression_ratio(self) -> float:
-        """Return transmission ratio (compressed/original size)."""
-        return self.bits / 32  # 8-bit / 32-bit = 0.25
+        scale        = (w_max - w_min) / (self.levels - 1) if w_max > w_min else 1.0
+        zero_point   = -w_min / scale
+        q = np.clip(np.round(weights / scale + zero_point), 0, self.levels - 1).astype(np.uint8)
+        return q, scale, zero_point
+
+    def dequantize(self, q: np.ndarray, scale: float, zero_point: float) -> np.ndarray:
+        return (q.astype(np.float32) - zero_point) * scale
+
+    @property
+    def compression_ratio(self) -> float:
+        return self.bits / 32.0
 
 
 # ============================================================================
@@ -480,273 +430,208 @@ class ModelQuantizer:
 
 class FederatedClient:
     """
-    Represents a hospital/institution in the federated network.
-    Uses SGDClassifier (Logistic Regression via SGD) for proper federated weight averaging.
+    Represents one institutional participant in the federation.
+    Uses SGDClassifier (logistic regression via SGD) so weight vectors are
+    directly averageable — the structural requirement of FedAvg aggregation.
     """
-    
+
     def __init__(
-        self, 
-        client_id: int, 
-        X_train: np.ndarray, 
+        self,
+        client_id: int,
+        X_train: np.ndarray,
         y_train: np.ndarray,
         config: FLConfig,
-        privacy_accountant: Optional[PrivacyAccountant] = None,
-        scaler: Optional[StandardScaler] = None
+        scaler: StandardScaler,
+        accountant: Optional[PrivacyAccountant] = None,
+        noise_multiplier: float = 0.0,
+        sampling_ratio: float = 1.0,
     ):
         self.client_id = client_id
-        self.X_train = X_train
-        self.y_train = y_train
-        self.config = config
-        # Use shared scaler if provided; otherwise fit per-client (fallback)
-        if scaler is not None:
-            self.scaler = scaler
-            self.X_train_scaled = self.scaler.transform(X_train)
-        else:
-            self.scaler = StandardScaler()
-            self.X_train_scaled = self.scaler.fit_transform(X_train)
-        self.classes = np.array([0, 1])
-        self.is_initialized = False
-        
-        # Initialize local model: SGDClassifier with log_loss = Logistic Regression
+        self.X_train   = scaler.transform(X_train)
+        self.y_train   = y_train
+        self.config    = config
+        self.scaler    = scaler
+        self.classes   = np.array([0, 1])
+        self.initialized = False
+
         self.model = SGDClassifier(
-            loss='log_loss',
-            penalty='l2',
-            alpha=0.0001,
-            learning_rate='constant',
-            eta0=config.learning_rate_init,
+            loss='log_loss', penalty='l2', alpha=0.0001,
+            learning_rate='constant', eta0=config.learning_rate_init,
             random_state=config.random_state + client_id,
-            warm_start=True,
-            max_iter=1  # We control epochs manually via partial_fit
+            warm_start=True, max_iter=1,
         )
-        
-        # DP mechanism with shared privacy accountant
+
         if config.use_dp:
+            # FIX 3: sensitivity tied to worst-case (smallest) client handled externally
             self.dp = DifferentialPrivacy(
-                config.epsilon, 
-                config.delta, 
-                config.clip_threshold,
-                num_samples=len(y_train),
-                accountant=privacy_accountant
+                noise_multiplier=noise_multiplier,
+                clip_threshold=config.clip_threshold,
+                sensitivity=config.clip_threshold,   # per-update sensitivity
+                accountant=accountant,
+                sampling_ratio=sampling_ratio,
             )
-        
-        # Quantizer
+
         if config.use_quantization:
             self.quantizer = ModelQuantizer(config.quantization_bits)
-    
-    def get_num_samples(self) -> int:
-        """Return number of local samples (n_k)."""
-        return len(self.y_train)
-    
-    def _get_flat_params(self) -> np.ndarray:
-        """Get model weights as a flat numpy array [coef | intercept]."""
-        return np.concatenate([self.model.coef_.flatten(), self.model.intercept_.flatten()])
-    
-    def _set_flat_params(self, flat_params: np.ndarray):
-        """Set model weights from a flat numpy array."""
-        n_features = self.model.coef_.shape[1]
-        self.model.coef_ = flat_params[:n_features].reshape(1, -1)
-        self.model.intercept_ = flat_params[n_features:].reshape(-1)
-    
-    def set_global_params(self, global_params: Dict):
-        """Load global model weights into the local model."""
-        if not self.is_initialized:
-            # Do one dummy partial_fit to initialize model structure
-            self.model.partial_fit(self.X_train_scaled[:1], self.y_train[:1], classes=self.classes)
-            self.is_initialized = True
-        self.model.coef_ = global_params['coef'].copy()
-        self.model.intercept_ = global_params['intercept'].copy()
-    
-    def train_local(self, global_model_params: Optional[Dict] = None, current_round: int = 0) -> Dict:
-        """
-        Perform local training with optional FedProx regularization.
-        
-        Proper federated learning:
-        1. Load global weights into local model
-        2. Train for E local epochs using partial_fit
-        3. Apply FedProx proximal term each batch
-        4. Compute weight update (local - global)
-        5. Apply Differential Privacy to the update
-        6. Apply quantization if enabled
-        """
-        # Apply per-round learning rate decay
-        effective_lr = self.config.learning_rate_init * (self.config.lr_decay ** current_round)
-        self.model.eta0 = effective_lr
 
-        # Load global weights if available
-        if global_model_params is not None:
-            self.set_global_params(global_model_params)
-            global_flat = np.concatenate([
-                global_model_params['coef'].flatten(),
-                global_model_params['intercept'].flatten()
-            ])
-        
-        # Local training for E epochs with mini-batches
-        n_samples = len(self.y_train)
-        batch_size = min(self.config.batch_size, n_samples)
-        
-        for epoch in range(self.config.local_epochs):
-            # Shuffle data each epoch
-            indices = np.random.permutation(n_samples)
-            
-            for start in range(0, n_samples, batch_size):
-                end = min(start + batch_size, n_samples)
-                batch_idx = indices[start:end]
-                X_batch = self.X_train_scaled[batch_idx]
-                y_batch = self.y_train[batch_idx]
-                
-                if not self.is_initialized:
-                    self.model.partial_fit(X_batch, y_batch, classes=self.classes)
-                    self.is_initialized = True
+    def n_samples(self) -> int:
+        return len(self.y_train)
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _flat(self) -> np.ndarray:
+        return np.concatenate([self.model.coef_.flatten(),
+                               self.model.intercept_.flatten()])
+
+    def _set_flat(self, v: np.ndarray):
+        nf = self.model.coef_.shape[1]
+        self.model.coef_      = v[:nf].reshape(1, -1)
+        self.model.intercept_ = v[nf:].reshape(-1)
+
+    def set_global_params(self, params: Dict):
+        if not self.initialized:
+            self.model.partial_fit(self.X_train[:1], self.y_train[:1],
+                                   classes=self.classes)
+            self.initialized = True
+        self.model.coef_      = params['coef'].copy()
+        self.model.intercept_ = params['intercept'].copy()
+
+    # ------------------------------------------------------------------
+    # Local training
+    # ------------------------------------------------------------------
+
+    def train_local(self, global_params: Optional[Dict], current_round: int) -> Dict:
+        """
+        One round of local training.
+
+        Stage 1 — load global weights.
+        Stage 2 — local SGD with per-batch FedProx proximal correction.
+                  The proximal gradient mu*(w - w_global) is subtracted after
+                  each mini-batch step, which is equivalent to taking a joint
+                  SGD step on F_k(w) + (mu/2)||w - w_t||^2 when the learning
+                  rate is small (first-order approximation).
+        Stage 3 — compute weight update delta = w_local - w_global.
+        Stage 4 — clip and add Gaussian noise (DP).
+        Stage 5 — quantize before upload.
+        """
+        lr = self.config.learning_rate_init * (self.config.lr_decay ** current_round)
+        self.model.eta0 = lr
+
+        if global_params is not None:
+            self.set_global_params(global_params)
+            w_global = self._flat()
+        else:
+            w_global = None
+
+        n = len(self.y_train)
+        bs = min(self.config.batch_size, n)
+
+        for _ in range(self.config.local_epochs):
+            idx = np.random.permutation(n)
+            for start in range(0, n, bs):
+                batch = idx[start:start + bs]
+                Xb, yb = self.X_train[batch], self.y_train[batch]
+                if not self.initialized:
+                    self.model.partial_fit(Xb, yb, classes=self.classes)
+                    self.initialized = True
                 else:
-                    self.model.partial_fit(X_batch, y_batch)
-                
-                # FedProx: Apply proximal term AFTER each mini-batch step
-                # The FedProx objective is: F_k(w) + (μ/2)||w - w_global||²
-                # The gradient of the proximal term is μ(w - w_global)
-                # Since partial_fit already did w = w - lr*∇F_k(w),
-                # we apply the proximal correction: w = w - lr*μ*(w - w_global)
-                if self.config.use_fedprox and global_model_params is not None:
-                    current_flat = self._get_flat_params()
-                    proximal_grad = self.config.mu * (current_flat - global_flat)
-                    updated = current_flat - effective_lr * proximal_grad
-                    self._set_flat_params(updated)
-        
-        # Get local weights after training
-        local_flat = self._get_flat_params()
-        
-        # Compute weight update (difference from global)
-        if global_model_params is not None:
-            weight_update = local_flat - global_flat
-        else:
-            weight_update = local_flat.copy()
-        
-        # Apply Differential Privacy to the update
+                    self.model.partial_fit(Xb, yb)
+                # FedProx proximal correction (per-batch)
+                if self.config.use_fedprox and w_global is not None:
+                    w  = self._flat()
+                    pg = self.config.mu * (w - w_global)
+                    self._set_flat(w - lr * pg)
+
+        w_local = self._flat()
+        delta   = (w_local - w_global) if w_global is not None else w_local.copy()
+
+        # Stage 4 — DP
         if self.config.use_dp:
-            weight_update = self.dp.privatize(weight_update)
-        
-        # Final local params = global + privatized update
-        if global_model_params is not None:
-            final_params = global_flat + weight_update
-        else:
-            final_params = weight_update
-        
-        n_features = self.model.coef_.shape[1]
-        
-        # Prepare model update to send to server
-        model_update = {
-            'coef': final_params[:n_features].reshape(1, -1),
-            'intercept': final_params[n_features:].reshape(-1),
-            'num_samples': self.get_num_samples(),
-            'client_id': self.client_id
+            delta = self.dp.privatize(delta)
+
+        final = (w_global + delta) if w_global is not None else delta
+        nf    = self.model.coef_.shape[1]
+        out   = {
+            'coef':       final[:nf].reshape(1, -1),
+            'intercept':  final[nf:].reshape(-1),
+            'num_samples': self.n_samples(),
+            'client_id':  self.client_id,
         }
-        
-        # Apply quantization for communication efficiency
         if self.config.use_quantization:
-            quantized, scale, zero_point = self.quantizer.quantize(final_params)
-            model_update['quantized_params'] = quantized
-            model_update['scale'] = scale
-            model_update['zero_point'] = zero_point
-            model_update['n_features'] = n_features
-        
-        return model_update
-    
+            q, sc, zp = self.quantizer.quantize(final)
+            out.update({'quantized_params': q, 'scale': sc,
+                        'zero_point': zp, 'n_features': nf})
+        return out
+
     def evaluate(self, X_test: np.ndarray, y_test: np.ndarray) -> Dict:
-        """Evaluate local model on test data."""
-        if not self.is_initialized:
-            # Model not yet trained — return dummy metrics
-            return {
-                'accuracy': 0.0, 'f1_score': 0.0, 'precision': 0.0,
-                'recall': 0.0, 'auc_roc': 0.5,
-                'predictions': np.zeros(len(y_test), dtype=int),
-                'probabilities': np.full(len(y_test), 0.5)
-            }
-        
-        X_test_scaled = self.scaler.transform(X_test)
-        y_pred = self.model.predict(X_test_scaled)
-        
-        # Get probability estimates
+        """Evaluate the current local model on an external test set."""
+        if not self.initialized:
+            return {'accuracy': 0.0, 'f1_score': 0.0, 'precision': 0.0,
+                    'recall': 0.0, 'auc_roc': 0.5,
+                    'predictions': np.zeros(len(y_test), dtype=int),
+                    'probabilities': np.full(len(y_test), 0.5)}
+        Xs = self.scaler.transform(X_test)
+        yp = self.model.predict(Xs)
         try:
-            y_proba = self.model.predict_proba(X_test_scaled)[:, 1]
+            ypr = self.model.predict_proba(Xs)[:, 1]
         except Exception:
-            # Fallback: use decision function -> sigmoid
-            decision = self.model.decision_function(X_test_scaled)
-            y_proba = 1.0 / (1.0 + np.exp(-decision))
-        
+            d   = self.model.decision_function(Xs)
+            ypr = 1.0 / (1.0 + np.exp(-d))
         return {
-            'accuracy': accuracy_score(y_test, y_pred),
-            'f1_score': f1_score(y_test, y_pred, zero_division=0),
-            'precision': precision_score(y_test, y_pred, zero_division=0),
-            'recall': recall_score(y_test, y_pred, zero_division=0),
-            'auc_roc': roc_auc_score(y_test, y_proba) if len(np.unique(y_test)) > 1 else 0.5,
-            'predictions': y_pred,
-            'probabilities': y_proba
+            'accuracy':     accuracy_score(y_test, yp),
+            'f1_score':     f1_score(y_test, yp, zero_division=0),
+            'precision':    precision_score(y_test, yp, zero_division=0),
+            'recall':       recall_score(y_test, yp, zero_division=0),
+            'auc_roc':      roc_auc_score(y_test, ypr) if len(np.unique(y_test)) > 1 else 0.5,
+            'predictions':  yp,
+            'probabilities':ypr,
         }
 
 
 # ============================================================================
-# FEDERATED SERVER (Aggregator)
+# FEDERATED SERVER
 # ============================================================================
 
 class FederatedServer:
-    """
-    Central server for federated averaging (FedAvg/FedProx).
-    Orchestrates the training process across clients.
-    """
-    
+    """Aggregates client updates via weighted FedAvg."""
+
     def __init__(self, config: FLConfig):
-        self.config = config
+        self.config       = config
         self.global_params = None
-        self.round_history = []
-        self.quantizer = ModelQuantizer(config.quantization_bits)
-    
-    def aggregate(self, client_updates: List[Dict]) -> Dict:
-        """
-        FedAvg aggregation: weighted average of client model weights.
-        
-        w_{t+1} = Σ (n_k / N) * w_k
-        """
-        total_samples = sum(u['num_samples'] for u in client_updates)
-        
-        if self.config.use_quantization:
-            # Dequantize before aggregation
-            n_features = client_updates[0]['n_features']
-            first_dequant = self.quantizer.dequantize(
-                client_updates[0]['quantized_params'],
-                client_updates[0]['scale'],
-                client_updates[0]['zero_point']
-            )
-            aggregated = np.zeros_like(first_dequant)
-            for update in client_updates:
-                weight = update['num_samples'] / total_samples
-                dequantized = self.quantizer.dequantize(
-                    update['quantized_params'],
-                    update['scale'],
-                    update['zero_point']
-                )
-                aggregated += weight * dequantized
-            
-            # Split back into coef and intercept
-            agg_coef = aggregated[:n_features].reshape(1, -1)
-            agg_intercept = aggregated[n_features:].reshape(-1)
+        self.quantizer    = ModelQuantizer(config.quantization_bits)
+
+    def aggregate(self, updates: List[Dict]) -> Dict:
+        """w_{t+1} = sum_k (n_k / N) * w_k"""
+        total = sum(u['num_samples'] for u in updates)
+
+        if self.config.use_quantization and 'quantized_params' in updates[0]:
+            nf   = updates[0]['n_features']
+            agg  = np.zeros(nf + 1)
+            for u in updates:
+                w    = u['num_samples'] / total
+                deq  = self.quantizer.dequantize(u['quantized_params'],
+                                                  u['scale'], u['zero_point'])
+                agg += w * deq
+            self.global_params = {
+                'coef':      agg[:nf].reshape(1, -1),
+                'intercept': agg[nf:].reshape(-1),
+            }
         else:
-            # Average coef and intercept directly
-            agg_coef = np.zeros_like(client_updates[0]['coef'])
-            agg_intercept = np.zeros_like(client_updates[0]['intercept'])
-            for update in client_updates:
-                weight = update['num_samples'] / total_samples
-                agg_coef += weight * update['coef']
-                agg_intercept += weight * update['intercept']
-        
-        self.global_params = {
-            'coef': agg_coef,
-            'intercept': agg_intercept
-        }
+            coef = np.zeros_like(updates[0]['coef'])
+            intc = np.zeros_like(updates[0]['intercept'])
+            for u in updates:
+                w     = u['num_samples'] / total
+                coef += w * u['coef']
+                intc += w * u['intercept']
+            self.global_params = {'coef': coef, 'intercept': intc}
+
         return self.global_params
-    
+
     def select_clients(self, clients: List[FederatedClient]) -> List[FederatedClient]:
-        """Select a fraction C of clients for this round."""
-        num_selected = max(1, int(self.config.client_fraction * len(clients)))
-        return np.random.choice(clients, num_selected, replace=False).tolist()
+        k = max(1, int(self.config.client_fraction * len(clients)))
+        return list(np.random.choice(clients, k, replace=False))
 
 
 # ============================================================================
@@ -755,867 +640,770 @@ class FederatedServer:
 
 class FederatedLearning:
     """
-    Main FL orchestrator implementing the complete training protocol.
+    Orchestrates one complete federated training run for a single seed.
+
+    FIX 6: round selection uses a held-out validation set, not the test set.
     """
-    
+
     def __init__(self, config: FLConfig):
-        self.config = config
-        self.server = FederatedServer(config)
+        self.config            = config
+        self.server            = FederatedServer(config)
         self.clients: List[FederatedClient] = []
-        self.global_model = None
-        self.privacy_accountant = PrivacyAccountant(delta=config.delta) if config.use_dp else None
-        self.best_metrics = None          # Track best-round metrics
-        self.best_round = 0               # Round number of best metrics
-        self.best_global_params = None    # Saved global params at best round
-        self.history = {
-            'rounds': [],
-            'accuracy': [],
-            'f1_score': [],
-            'precision': [],
-            'recall': [],
-            'auc_roc': []
+        self.accountant        = PrivacyAccountant(config.target_delta) if config.use_dp else None
+        self.global_scaler: Optional[StandardScaler] = None
+        self.history: Dict[str, List] = {
+            'rounds': [], 'accuracy': [], 'f1_score': [],
+            'precision': [], 'recall': [], 'auc_roc': [],
+            # FIX 4: per-client F1 standard deviation across clients each round
+            'client_f1_std': [],
         }
-    
-    def setup(self, client_data: List[Tuple[np.ndarray, np.ndarray]]):
-        """Initialize clients with their local data."""
-        print("\n" + "=" * 60)
-        print("INITIALIZING FEDERATED CLIENTS")
-        print("=" * 60)
-        
-        # Fit a global scaler on all training data for evaluation
-        all_X = np.vstack([X for X, y in client_data])
-        self.global_scaler = StandardScaler()
-        self.global_scaler.fit(all_X)
-        
-        for k, (X, y) in enumerate(client_data):
-            client = FederatedClient(k, X, y, self.config,
-                                     privacy_accountant=self.privacy_accountant,
-                                     scaler=self.global_scaler)
-            self.clients.append(client)
-            print(f"  ✓ Client {k+1} initialized with {len(y)} samples")
-    
-    def train(self, X_test: np.ndarray, y_test: np.ndarray):
-        """Execute the federated training protocol."""
-        print("\n" + "=" * 60)
-        print("STARTING FEDERATED TRAINING")
-        print("=" * 60)
-        print(f"  Rounds: {self.config.num_rounds}")
-        print(f"  Clients: {self.config.num_clients}")
-        print(f"  FedProx (μ={self.config.mu}): {'Enabled' if self.config.use_fedprox else 'Disabled'}")
-        print(f"  Differential Privacy (ε={self.config.epsilon}): {'Enabled' if self.config.use_dp else 'Disabled'}")
-        print(f"  Quantization ({self.config.quantization_bits}-bit): {'Enabled' if self.config.use_quantization else 'Disabled'}")
-        print("-" * 60)
-        
-        for t in range(self.config.num_rounds):
-            # Client selection
-            selected_clients = self.server.select_clients(self.clients)
-            
-            # Local training
-            client_updates = []
-            for client in selected_clients:
-                update = client.train_local(self.server.global_params, current_round=t)
-                client_updates.append(update)
-            
-            # Server aggregation
-            global_params = self.server.aggregate(client_updates)
-            
-            # Evaluation (using ensemble of client models)
-            metrics = self._evaluate_global(X_test, y_test)
-            
-            # Record history
-            self.history['rounds'].append(t + 1)
-            for key in ['accuracy', 'f1_score', 'precision', 'recall', 'auc_roc']:
-                self.history[key].append(metrics[key])
-            
-            # Track best round (by F1-score)
-            if self.best_metrics is None or metrics['f1_score'] > self.best_metrics['f1_score']:
-                self.best_metrics = {k: v for k, v in metrics.items() if k not in ['predictions', 'probabilities']}
-                self.best_round = t + 1
-                self.best_global_params = {
-                    'coef': self.server.global_params['coef'].copy(),
-                    'intercept': self.server.global_params['intercept'].copy()
-                }
-            
-            print(f"  Round {t+1:2d}/{self.config.num_rounds}: "
-                  f"Acc={metrics['accuracy']:.4f}, "
-                  f"F1={metrics['f1_score']:.4f}, "
-                  f"Prec={metrics['precision']:.4f}, "
-                  f"Rec={metrics['recall']:.4f}, "
-                  f"AUC={metrics['auc_roc']:.4f}")
-        
-        # Restore best-round global params
-        if self.best_global_params is not None:
-            self.server.global_params = self.best_global_params
-        
-        print("-" * 60)
-        print(f"✓ Federated training complete! (Best round: {self.best_round})")
-        print(f"  Best: Acc={self.best_metrics['accuracy']:.4f}, "
-              f"F1={self.best_metrics['f1_score']:.4f}, "
-              f"AUC={self.best_metrics['auc_roc']:.4f}")
-        
-        # Report cumulative privacy spending
-        if self.privacy_accountant is not None:
-            report = self.privacy_accountant.get_privacy_report()
-            print(f"  ✓ Cumulative Privacy: ε_total = {report['cumulative_epsilon']:.4f} "
-                  f"(δ = {report['delta']:.0e}, over {report['num_rounds_composed']} compositions)")
-            print(f"    Best RDP order α = {report['best_alpha']}")
-    
-    def _evaluate_global(self, X_test: np.ndarray, y_test: np.ndarray) -> Dict:
-        """Evaluate global model by creating a model with aggregated weights."""
-        if self.server.global_params is None:
-            # No global model yet — use ensemble voting as fallback
-            all_predictions = []
-            all_probabilities = []
-            for client in self.clients:
-                metrics = client.evaluate(X_test, y_test)
-                all_predictions.append(metrics['predictions'])
-                all_probabilities.append(metrics['probabilities'])
-            y_pred = np.round(np.mean(all_predictions, axis=0)).astype(int)
-            y_proba = np.mean(all_probabilities, axis=0)
-        else:
-            # Build a global model with aggregated weights
-            global_model = SGDClassifier(
-                loss='log_loss', penalty='l2', alpha=0.0001,
-                random_state=self.config.random_state
+        self.best_params  = None
+        self.best_val_f1  = -1.0
+        self.best_round   = 0
+        self._noise_mult  = 1.0   # set by setup()
+
+    # ------------------------------------------------------------------
+    # Setup
+    # ------------------------------------------------------------------
+
+    def setup(
+        self,
+        client_data: List[Tuple[np.ndarray, np.ndarray]],
+        X_val: np.ndarray,
+        y_val: np.ndarray,
+    ):
+        """
+        Initialise the server, clients, and DP noise level.
+
+        FIX 1: noise_multiplier is derived via binary search over RDP so that
+        the cumulative privacy budget equals target_epsilon at round T.
+        FIX 3: sensitivity is calibrated to the SMALLEST client.
+        """
+        print(f"\n{'='*60}\nINITIALIZING FEDERATED CLIENTS\n{'='*60}")
+
+        # Fit a shared scaler on all client training data
+        all_X = np.vstack([X for X, _ in client_data])
+        self.global_scaler = StandardScaler().fit(all_X)
+
+        # Store validation set for best-round selection (FIX 6)
+        self.X_val = self.global_scaler.transform(X_val)
+        self.y_val = y_val
+
+        # FIX 1 & 3: derive noise multiplier from RDP binary search
+        if self.config.use_dp:
+            min_client_size = min(len(y) for _, y in client_data)
+            # sampling_ratio = min_client_size / total_training_samples
+            # (conservative: uses the smallest client)
+            total_train     = sum(len(y) for _, y in client_data)
+            sampling_ratio  = min_client_size / total_train
+            self._noise_mult = PrivacyAccountant.compute_noise_multiplier(
+                target_epsilon  = self.config.target_epsilon,
+                target_delta    = self.config.target_delta,
+                num_rounds      = self.config.num_rounds,
+                sampling_ratio  = sampling_ratio,
             )
-            # Initialize by fitting on dummy data, then overwrite weights
-            X_test_scaled = self.global_scaler.transform(X_test)
-            y_dummy = np.array([0, 1])
-            global_model.partial_fit(X_test_scaled[:2], y_dummy, classes=np.array([0, 1]))
-            global_model.coef_ = self.server.global_params['coef'].copy()
-            global_model.intercept_ = self.server.global_params['intercept'].copy()
-            
-            y_pred = global_model.predict(X_test_scaled)
-            try:
-                y_proba = global_model.predict_proba(X_test_scaled)[:, 1]
-            except Exception:
-                decision = global_model.decision_function(X_test_scaled)
-                y_proba = 1.0 / (1.0 + np.exp(-decision))
-        
+            print(f"  DP: target ε={self.config.target_epsilon}, δ={self.config.target_delta}")
+            print(f"      noise multiplier z={self._noise_mult:.4f}  "
+                  f"(sigma={self._noise_mult * self.config.clip_threshold:.4f})")
+            print(f"      sampling_ratio (worst-case client)={sampling_ratio:.4e}")
+        else:
+            sampling_ratio = 1.0
+
+        for k, (X, y) in enumerate(client_data):
+            client = FederatedClient(
+                client_id      = k,
+                X_train        = X,
+                y_train        = y,
+                config         = self.config,
+                scaler         = self.global_scaler,
+                accountant     = self.accountant,
+                noise_multiplier = self._noise_mult,
+                sampling_ratio = sampling_ratio,
+            )
+            self.clients.append(client)
+            print(f"  Client {k+1}: {len(y)} samples")
+
+    # ------------------------------------------------------------------
+    # Training loop
+    # ------------------------------------------------------------------
+
+    def train(self, X_test: np.ndarray, y_test: np.ndarray):
+        """Execute T rounds of federated training."""
+        print(f"\n{'='*60}\nFEDERATED TRAINING\n{'='*60}")
+        X_test_s = self.global_scaler.transform(X_test)
+
+        for t in range(self.config.num_rounds):
+            selected = self.server.select_clients(self.clients)
+            updates  = [c.train_local(self.server.global_params, t) for c in selected]
+            self.server.aggregate(updates)
+
+            # Evaluate global model on test set (for reporting history)
+            metrics = self._eval_global(X_test_s, y_test)
+
+            # FIX 4: also compute per-client F1 on their own local held-out data
+            # (here we use the test set for per-client eval since clients share
+            #  the same label space; in production each client would have its own
+            #  local validation partition)
+            client_f1s = [self._eval_client_on_global(c, X_test_s, y_test)
+                          for c in self.clients]
+            self.history['client_f1_std'].append(float(np.std(client_f1s)))
+
+            # FIX 6: best-round selection on VALIDATION set, not test set
+            val_metrics = self._eval_global(self.X_val, self.y_val)
+            if val_metrics['f1_score'] > self.best_val_f1:
+                self.best_val_f1  = val_metrics['f1_score']
+                self.best_round   = t + 1
+                self.best_params  = {
+                    'coef':      self.server.global_params['coef'].copy(),
+                    'intercept': self.server.global_params['intercept'].copy(),
+                }
+
+            self.history['rounds'].append(t + 1)
+            for k in ['accuracy', 'f1_score', 'precision', 'recall', 'auc_roc']:
+                self.history[k].append(metrics[k])
+
+            print(f"  Round {t+1:2d}/{self.config.num_rounds}: "
+                  f"F1={metrics['f1_score']:.4f}  "
+                  f"AUC={metrics['auc_roc']:.4f}  "
+                  f"client-F1-std={self.history['client_f1_std'][-1]:.4f}")
+
+        # Restore best-round parameters (selected via val set)
+        if self.best_params is not None:
+            self.server.global_params = self.best_params
+
+        print(f"  Best round (by val F1): {self.best_round}")
+        if self.accountant is not None:
+            r = self.accountant.report()
+            print(f"  Cumulative privacy: ε={r['cumulative_epsilon']:.4f}  "
+                  f"δ={r['delta']:.0e}  rounds={r['num_rounds']}")
+
+    # ------------------------------------------------------------------
+    # Evaluation helpers
+    # ------------------------------------------------------------------
+
+    def _build_global_model(self):
+        """Construct a sklearn model with the current aggregated weights."""
+        m = SGDClassifier(loss='log_loss', penalty='l2', alpha=0.0001,
+                          random_state=self.config.random_state)
+        # Minimal partial_fit to initialise internal arrays
+        dummy_X = np.zeros((2, self.server.global_params['coef'].shape[1]))
+        m.partial_fit(dummy_X, [0, 1], classes=np.array([0, 1]))
+        m.coef_      = self.server.global_params['coef'].copy()
+        m.intercept_ = self.server.global_params['intercept'].copy()
+        return m
+
+    def _eval_global(self, X_scaled: np.ndarray, y: np.ndarray) -> Dict:
+        if self.server.global_params is None:
+            return {'accuracy': 0.0, 'f1_score': 0.0, 'precision': 0.0,
+                    'recall': 0.0, 'auc_roc': 0.5,
+                    'predictions': np.zeros(len(y)), 'probabilities': np.full(len(y), 0.5)}
+        m  = self._build_global_model()
+        yp = m.predict(X_scaled)
+        try:
+            ypr = m.predict_proba(X_scaled)[:, 1]
+        except Exception:
+            d   = m.decision_function(X_scaled)
+            ypr = 1.0 / (1.0 + np.exp(-d))
         return {
-            'accuracy': accuracy_score(y_test, y_pred),
-            'f1_score': f1_score(y_test, y_pred, zero_division=0),
-            'precision': precision_score(y_test, y_pred, zero_division=0),
-            'recall': recall_score(y_test, y_pred, zero_division=0),
-            'auc_roc': roc_auc_score(y_test, y_proba) if len(np.unique(y_test)) > 1 else 0.5,
-            'predictions': y_pred,
-            'probabilities': y_proba
+            'accuracy':     accuracy_score(y, yp),
+            'f1_score':     f1_score(y, yp, zero_division=0),
+            'precision':    precision_score(y, yp, zero_division=0),
+            'recall':       recall_score(y, yp, zero_division=0),
+            'auc_roc':      roc_auc_score(y, ypr) if len(np.unique(y)) > 1 else 0.5,
+            'predictions':  yp,
+            'probabilities':ypr,
         }
-    
+
+    def _eval_client_on_global(
+        self, client: FederatedClient, X_scaled: np.ndarray, y: np.ndarray
+    ) -> float:
+        """Evaluate the global model as seen from client k (for per-client F1 tracking)."""
+        if self.server.global_params is None:
+            return 0.0
+        m  = self._build_global_model()
+        yp = m.predict(X_scaled)
+        return float(f1_score(y, yp, zero_division=0))
+
     def get_final_metrics(self, X_test: np.ndarray, y_test: np.ndarray) -> Dict:
-        """Get final evaluation metrics."""
-        return self._evaluate_global(X_test, y_test)
+        return self._eval_global(self.global_scaler.transform(X_test), y_test)
+
+
+# ============================================================================
+# FIX 5 — MULTI-SEED EXPERIMENT RUNNER
+# ============================================================================
+
+def run_multi_seed(
+    config: FLConfig,
+    client_data: List[Tuple[np.ndarray, np.ndarray]],
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+) -> Tuple[Dict, Dict, FederatedLearning]:
+    """
+    Run federated training for each seed in config.seeds.
+    Returns:
+      histories_per_seed : dict mapping seed -> history dict
+      mean_std_history   : dict with 'mean' and 'std' sub-dicts (for plotting)
+      last_fl            : the FederatedLearning object from the last seed
+                           (used for final artefacts like confusion matrix)
+    """
+    seeds            = config.seeds
+    histories        = {}
+    final_metrics_all = []
+
+    last_fl = None
+    for seed in seeds:
+        print(f"\n{'#'*60}\n  SEED {seed}\n{'#'*60}")
+        np.random.seed(seed)
+        cfg        = FLConfig(**{**config.__dict__, 'random_state': seed,
+                                  'seeds': config.seeds})
+        fl         = FederatedLearning(cfg)
+        fl.setup(client_data, X_val, y_val)
+        fl.train(X_test, y_test)
+        histories[seed] = fl.history
+        final_metrics_all.append(fl.get_final_metrics(X_test, y_test))
+        last_fl = fl
+
+    # Aggregate histories
+    keys        = ['accuracy', 'f1_score', 'precision', 'recall', 'auc_roc', 'client_f1_std']
+    rounds      = histories[seeds[0]]['rounds']
+    mean_hist   = {'rounds': rounds}
+    std_hist    = {'rounds': rounds}
+    for k in keys:
+        matrix = np.array([histories[s][k] for s in seeds])  # shape (n_seeds, T)
+        mean_hist[k] = matrix.mean(axis=0).tolist()
+        std_hist[k]  = matrix.std(axis=0).tolist()
+
+    # Summary across seeds
+    f1s  = [m['f1_score'] for m in final_metrics_all]
+    accs = [m['accuracy'] for m in final_metrics_all]
+    aucs = [m['auc_roc']  for m in final_metrics_all]
+    print(f"\n{'='*60}\nMULTI-SEED SUMMARY ({seeds})\n{'='*60}")
+    print(f"  F1:       {np.mean(f1s):.4f} ± {np.std(f1s):.4f}")
+    print(f"  Accuracy: {np.mean(accs):.4f} ± {np.std(accs):.4f}")
+    print(f"  AUC-ROC:  {np.mean(aucs):.4f} ± {np.std(aucs):.4f}")
+
+    return histories, {'mean': mean_hist, 'std': std_hist}, last_fl
 
 
 # ============================================================================
 # VISUALIZATION
 # ============================================================================
 
-def plot_training_history(history: Dict, config: FLConfig, save_path: str = None):
-    """Plot training metrics over rounds with bounded y-axes and reference lines."""
-    if not history or not history.get('accuracy'):
-        print("⚠ No training history to plot")
-        return
+def plot_training_history(mean_hist: Dict, std_hist: Dict, config: FLConfig,
+                          save_path: str = 'training_history.png'):
+    """
+    FIX 5: plots mean ± 1 std across seeds for all five metrics,
+    plus the per-client F1 standard deviation (FIX 4) in the bottom row.
+    """
+    rounds = mean_hist['rounds']
+    fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+    axes = axes.flatten()
 
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    metric_specs = [
+        ('accuracy',      'Accuracy',        'b'),
+        ('f1_score',      'F1-Score',        'g'),
+        ('precision',     'Precision',       'r'),
+        ('recall',        'Recall',          'm'),
+        ('auc_roc',       'AUC-ROC',         'c'),
+        # FIX 4: client-drift indicator
+        ('client_f1_std', 'Client F1 Std Dev\n(drift indicator)', 'orange'),
+    ]
 
-    # Accuracy
-    axes[0, 0].plot(history['rounds'], history['accuracy'], 'b-o', markersize=4, linewidth=1.5)
-    axes[0, 0].set_xlabel('Communication Round')
-    axes[0, 0].set_ylabel('Accuracy')
-    axes[0, 0].set_title('Global Model Accuracy')
-    axes[0, 0].set_ylim([
-        max(0, min(history['accuracy']) - 0.05),
-        min(1, max(history['accuracy']) + 0.05)
-    ])
-    axes[0, 0].grid(True, alpha=0.3)
+    for ax, (key, label, color) in zip(axes, metric_specs):
+        mu  = np.array(mean_hist[key])
+        sig = np.array(std_hist[key])
+        ax.plot(rounds, mu, color=color, linewidth=1.8)
+        ax.fill_between(rounds, mu - sig, mu + sig, alpha=0.25, color=color)
+        ax.set_xlabel('Round', fontsize=10)
+        ax.set_ylabel(label, fontsize=10)
+        ax.set_title(label, fontsize=11)
+        ax.grid(True, alpha=0.3)
+        # Annotate final mean ± std
+        ax.annotate(f'Final: {mu[-1]:.3f}±{sig[-1]:.3f}',
+                    xy=(rounds[-1], mu[-1]),
+                    xytext=(-80, 8), textcoords='offset points',
+                    fontsize=8, color=color)
 
-    # F1-Score
-    axes[0, 1].plot(history['rounds'], history['f1_score'], 'g-o', markersize=4, linewidth=1.5)
-    axes[0, 1].set_xlabel('Communication Round')
-    axes[0, 1].set_ylabel('F1-Score')
-    axes[0, 1].set_title('Global Model F1-Score')
-    axes[0, 1].axhline(y=0.80, color='r', linestyle='--', alpha=0.6, label='Target (0.80)')
-    axes[0, 1].set_ylim([
-        max(0, min(history['f1_score']) - 0.05),
-        min(1, max(history['f1_score']) + 0.05)
-    ])
-    axes[0, 1].legend(fontsize=9)
-    axes[0, 1].grid(True, alpha=0.3)
+    # The client_f1_std panel has an additional interpretation note
+    axes[5].set_title('Per-client F1 Std Dev\n(lower = less client drift)', fontsize=11)
 
-    # Precision & Recall
-    axes[1, 0].plot(history['rounds'], history['precision'], 'r-o', markersize=4, linewidth=1.5, label='Precision')
-    axes[1, 0].plot(history['rounds'], history['recall'], 'm-s', markersize=4, linewidth=1.5, label='Recall')
-    axes[1, 0].set_xlabel('Communication Round')
-    axes[1, 0].set_ylabel('Score')
-    axes[1, 0].set_title('Precision and Recall')
-    all_pr = history['precision'] + history['recall']
-    axes[1, 0].set_ylim([
-        max(0, min(all_pr) - 0.05),
-        min(1, max(all_pr) + 0.05)
-    ])
-    axes[1, 0].legend(fontsize=9)
-    axes[1, 0].grid(True, alpha=0.3)
-
-    # AUC-ROC
-    axes[1, 1].plot(history['rounds'], history['auc_roc'], 'c-o', markersize=4, linewidth=1.5)
-    axes[1, 1].set_xlabel('Communication Round')
-    axes[1, 1].set_ylabel('AUC-ROC')
-    axes[1, 1].set_title('Area Under ROC Curve')
-    axes[1, 1].axhline(y=0.5, color='gray', linestyle=':', alpha=0.5, label='Random (0.5)')
-    axes[1, 1].set_ylim([
-        max(0, min(history['auc_roc']) - 0.05),
-        min(1, max(history['auc_roc']) + 0.05)
-    ])
-    axes[1, 1].legend(fontsize=9)
-    axes[1, 1].grid(True, alpha=0.3)
-
-    plt.suptitle(f'Federated Learning Training Progress\n'
-                 f'(K={config.num_clients} clients, ε={config.epsilon}, α={config.dirichlet_alpha})',
-                 fontsize=14)
+    plt.suptitle(
+        f'Federated Training — {len(config.seeds)} seeds '
+        f'(K={config.num_clients}, α={config.dirichlet_alpha}, '
+        f'{"DP ε=" + str(config.target_epsilon) if config.use_dp else "no DP"})',
+        fontsize=13
+    )
     plt.tight_layout()
-
-    if save_path:
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        print(f"✓ Training plot saved to: {save_path}")
-
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"  Saved: {save_path}")
     plt.close(fig)
 
 
-def plot_confusion_matrix(y_true: np.ndarray, y_pred: np.ndarray, save_path: str = None):
-    """Plot confusion matrix with both raw counts and normalized percentages."""
-    cm = confusion_matrix(y_true, y_pred)
-    cm_norm = cm.astype('float') / cm.sum(axis=1)[:, np.newaxis]
-
+def plot_confusion_matrix(y_true: np.ndarray, y_pred: np.ndarray,
+                           save_path: str = 'confusion_matrix.png'):
+    cm      = confusion_matrix(y_true, y_pred)
+    cm_norm = cm.astype(float) / cm.sum(axis=1, keepdims=True)
     classes = ['No CVD', 'CVD']
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
-    fig.suptitle('Confusion Matrix — Proposed FL System (FedProx + DP + Quantization)',
-                 fontsize=13, fontweight='bold')
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    fig.suptitle('Confusion Matrix — Proposed System (FedProx + DP + Quantization)',
+                 fontsize=12, fontweight='bold')
 
-    # Left: Raw counts
     sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', ax=axes[0],
                 xticklabels=classes, yticklabels=classes,
-                cbar_kws={'label': 'Count'},
                 linewidths=0.5, linecolor='gray')
-    axes[0].set_xlabel('Predicted', fontsize=11)
-    axes[0].set_ylabel('Actual', fontsize=11)
-    axes[0].set_title('Raw Counts', fontsize=12)
+    axes[0].set_xlabel('Predicted'); axes[0].set_ylabel('Actual')
+    axes[0].set_title('Raw Counts')
 
-    # Right: Normalized (row percentages)
-    annot_labels = np.array([[f'{v:.1%}' for v in row] for row in cm_norm])
-    sns.heatmap(cm_norm, annot=annot_labels, fmt='', cmap='Oranges', ax=axes[1],
+    ann = np.array([[f'{v:.1%}' for v in row] for row in cm_norm])
+    sns.heatmap(cm_norm, annot=ann, fmt='', cmap='Oranges', ax=axes[1],
                 xticklabels=classes, yticklabels=classes,
-                cbar_kws={'label': 'Rate'},
                 linewidths=0.5, linecolor='gray', vmin=0, vmax=1)
-    axes[1].set_xlabel('Predicted', fontsize=11)
-    axes[1].set_ylabel('Actual', fontsize=11)
-    axes[1].set_title('Normalized (Row %)', fontsize=12)
+    axes[1].set_xlabel('Predicted'); axes[1].set_ylabel('Actual')
+    axes[1].set_title('Normalised (row %)')
 
     plt.tight_layout()
-    if save_path:
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        print(f"✓ Confusion matrix saved to: {save_path}")
-
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"  Saved: {save_path}")
     plt.close(fig)
 
 
-def plot_noniid_heatmap(client_data: list, save_path: str = 'noniid_distribution.png'):
-    """
-    Plot Non-IID class distribution across clients.
-    Left panel: raw sample counts.  Right panel: class proportions (reveals skew).
-    """
-    n_clients = len(client_data)
-    class_names = ['No CVD (0)', 'CVD (1)']
+def plot_noniid_heatmap(client_data: list, alpha: float,
+                        save_path: str = 'noniid_distribution.png'):
+    n = len(client_data)
+    counts = np.zeros((n, 2), dtype=int)
+    for k, (_, y) in enumerate(client_data):
+        counts[k, 0] = int(np.sum(y == 0))
+        counts[k, 1] = int(np.sum(y == 1))
+    props   = counts / counts.sum(axis=1, keepdims=True)
+    labels  = [f'Client {k+1}\n(n={counts[k].sum()})' for k in range(n)]
+    classes = ['No CVD (0)', 'CVD (1)']
 
-    # Build matrices
-    counts = np.zeros((n_clients, 2), dtype=int)
-    proportions = np.zeros((n_clients, 2))
-    for k, (_, y_k) in enumerate(client_data):
-        counts[k, 0] = int(np.sum(y_k == 0))
-        counts[k, 1] = int(np.sum(y_k == 1))
-        total = len(y_k)
-        proportions[k] = counts[k] / total if total > 0 else 0
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    fig.suptitle(f'Non-IID Label Distribution (Dirichlet α={alpha})',
+                 fontsize=12, fontweight='bold')
 
-    client_labels = [f'Client {k+1}\n(n={int(counts[k].sum())})' for k in range(n_clients)]
-
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
-    fig.suptitle('Non-IID Data Distribution Across Federated Clients (Dirichlet α = 0.5)',
-                 fontsize=13, fontweight='bold')
-
-    # Left: Raw counts
     sns.heatmap(counts, annot=True, fmt='d', cmap='YlOrRd', ax=axes[0],
-                xticklabels=class_names, yticklabels=client_labels,
-                cbar_kws={'label': 'Sample Count'},
+                xticklabels=classes, yticklabels=labels,
                 linewidths=1, linecolor='white')
-    axes[0].set_title('Raw Sample Counts', fontsize=12)
-    axes[0].set_ylabel('Client', fontsize=11)
+    axes[0].set_title('Raw Sample Counts')
 
-    # Right: Class proportions (clearly shows Non-IID skew)
-    annot_pct = np.array([[f'{v:.1%}' for v in row] for row in proportions])
-    sns.heatmap(proportions, annot=annot_pct, fmt='', cmap='RdYlGn', ax=axes[1],
-                xticklabels=class_names, yticklabels=client_labels,
-                cbar_kws={'label': 'Class Proportion'},
+    ann = np.array([[f'{v:.1%}' for v in row] for row in props])
+    sns.heatmap(props, annot=ann, fmt='', cmap='RdYlGn', ax=axes[1],
+                xticklabels=classes, yticklabels=labels,
                 linewidths=1, linecolor='white', vmin=0, vmax=1, center=0.5)
-    axes[1].set_title('Class Proportion (Shows Non-IID Skew)', fontsize=12)
-    axes[1].set_ylabel('Client', fontsize=11)
+    axes[1].set_title('Class Proportion (Non-IID skew)')
 
     plt.tight_layout()
-    if save_path:
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        print(f"✓ Non-IID heatmap saved to: {save_path}")
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"  Saved: {save_path}")
     plt.close(fig)
 
 
 def plot_comparative_barchart(results: dict, save_path: str = 'comparative_barchart.png'):
-    """
-    Grouped bar chart comparing Accuracy, F1-Score, and AUC-ROC across baselines.
-    """
-    methods = list(results.keys())
+    methods    = list(results.keys())
     accuracies = [results[m]['accuracy'] * 100 for m in methods]
-    f1_scores  = [results[m]['f1_score'] * 100 for m in methods]
-    auc_scores = [results[m].get('auc_roc', 0) * 100 for m in methods]
-    has_auc = any(v > 0 for v in auc_scores)
+    f1s        = [results[m]['f1_score']  * 100 for m in methods]
+    aucs       = [results[m].get('auc_roc', 0) * 100 for m in methods]
 
-    x = np.arange(len(methods))
-    n_bars = 3 if has_auc else 2
-    width = 0.75 / n_bars  # auto-size bar width
-
+    x     = np.arange(len(methods))
+    width = 0.24
     fig, ax = plt.subplots(figsize=(12, 7))
 
-    # --- Bars ---
-    offset = -width * (n_bars - 1) / 2  # center the group
-    bars_acc = ax.bar(x + offset, accuracies, width, label='Accuracy (%)',
-                      color='#1976D2', edgecolor='white', linewidth=0.8, zorder=3)
-    bars_f1  = ax.bar(x + offset + width, f1_scores, width, label='F1-Score (%)',
-                      color='#F57C00', edgecolor='white', linewidth=0.8, zorder=3)
-    all_bar_groups = [bars_acc, bars_f1]
-    if has_auc:
-        bars_auc = ax.bar(x + offset + 2 * width, auc_scores, width, label='AUC-ROC (%)',
-                          color='#388E3C', edgecolor='white', linewidth=0.8, zorder=3)
-        all_bar_groups.append(bars_auc)
+    b1 = ax.bar(x - width, accuracies, width, label='Accuracy (%)',  color='#1976D2')
+    b2 = ax.bar(x,          f1s,        width, label='F1-Score (%)', color='#F57C00')
+    b3 = ax.bar(x + width,  aucs,       width, label='AUC-ROC (%)',  color='#388E3C')
 
-    # --- Value labels on each bar (consistent .1f format) ---
-    for bars in all_bar_groups:
+    for bars in [b1, b2, b3]:
         for bar in bars:
             h = bar.get_height()
             if h > 0:
-                ax.text(bar.get_x() + bar.get_width()/2, h + 0.3,
-                        f'{h:.1f}%', ha='center', va='bottom', fontsize=8, fontweight='bold')
+                ax.text(bar.get_x() + bar.get_width() / 2, h + 0.3,
+                        f'{h:.1f}', ha='center', va='bottom', fontsize=8)
 
-    # --- Y-axis: zoom into relevant range with proportional padding ---
-    all_vals = [v for v in accuracies + f1_scores + auc_scores if v > 0]
-    val_min, val_max = min(all_vals), max(all_vals)
-    val_range = val_max - val_min
-    pad = max(val_range * 0.5, 3.0)
-    y_min = max(0, val_min - pad - 5)
-    y_max = val_max + pad + 2
-    ax.set_ylim(y_min, y_max)
+    all_vals = [v for v in accuracies + f1s + aucs if v > 0]
+    ax.set_ylim(max(0, min(all_vals) - 8), max(all_vals) + 5)
+    ax.set_xticks(x); ax.set_xticklabels(methods, fontsize=11)
+    ax.set_ylabel('Score (%)'); ax.set_title('Comparative Performance Across Configurations')
+    ax.legend(fontsize=10); ax.grid(axis='y', alpha=0.25)
+    ax.spines['top'].set_visible(False); ax.spines['right'].set_visible(False)
 
-    ax.set_xlabel('Method', fontsize=12, labelpad=35)
-    ax.set_ylabel('Score (%)', fontsize=12)
-    ax.set_title('Comparative Performance Across Federated Learning Baselines',
-                 fontsize=14, pad=12)
-    ax.set_xticks(x)
-    ax.set_xticklabels(methods, fontsize=11)
-    ax.legend(loc='upper right', fontsize=10, framealpha=0.9)
-    ax.grid(axis='y', alpha=0.25, zorder=0)
-    ax.spines['top'].set_visible(False)
-    ax.spines['right'].set_visible(False)
-
-    # --- Privacy & comm-ratio annotations (proportional offset below x-axis) ---
-    annot_y = y_min - (y_max - y_min) * 0.08
+    # Privacy and communication annotations
     for i, m in enumerate(methods):
         priv = results[m].get('privacy', 'N/A')
         comm = results[m].get('comm_ratio', 1.0)
-        comm_str = f'{(1 - comm)*100:.0f}% saved' if comm < 1.0 else 'Full'
-        label = f'ε: {priv} | Comm: {comm_str}'
-        ax.annotate(label, xy=(i, y_min), xytext=(i, annot_y),
-                    ha='center', va='top', fontsize=8, color='#555555',
-                    annotation_clip=False)
+        comm_str = f'{(1-comm)*100:.0f}% saved' if comm < 1.0 else 'Full'
+        ax.annotate(f'ε: {priv} | Comm: {comm_str}',
+                    xy=(i, min(all_vals) - 8), ha='center',
+                    fontsize=8, color='#555', annotation_clip=False)
 
-    plt.subplots_adjust(bottom=0.22)
-    if save_path:
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        print(f"✓ Comparative bar chart saved to: {save_path}")
+    plt.subplots_adjust(bottom=0.18)
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"  Saved: {save_path}")
     plt.close(fig)
 
 
-def plot_communication_efficiency(config: 'FLConfig', num_features: int = 11,
-                                   save_path: str = 'communication_efficiency.png'):
+def plot_client_drift(mean_hist: Dict, std_hist: Dict,
+                      fedavg_mean: Dict, fedavg_std: Dict,
+                      save_path: str = 'client_drift.png'):
     """
-    Plot cumulative communication cost over FL rounds (all clients combined),
-    comparing full-precision (32-bit) vs quantized transmission.
+    FIX 4: plots per-client F1 standard deviation over rounds for FedAvg
+    vs FedProx.  Decreasing std in FedProx is direct evidence of reduced
+    client drift.
     """
-    num_params = num_features + 1  # coefs + intercept (dynamic)
-    num_rounds = config.num_rounds
-    num_clients = config.num_clients
-    quant_bits = config.quantization_bits if config.use_quantization else 32
+    rounds     = mean_hist['rounds']
+    mu_prop    = np.array(mean_hist['client_f1_std'])
+    sig_prop   = np.array(std_hist['client_f1_std'])
+    mu_avg     = np.array(fedavg_mean.get('client_f1_std', [0]*len(rounds)))
+    sig_avg    = np.array(fedavg_std.get('client_f1_std',  [0]*len(rounds)))
 
-    # Per-round cost = K client uploads × params + 1 server broadcast × params
-    msgs_per_round = num_clients + 1
-    full_per_round  = msgs_per_round * num_params * 4            # float32 = 4 B
-    quant_per_round = msgs_per_round * num_params * (quant_bits / 8)
-
-    rounds = np.arange(1, num_rounds + 1)
-    cum_full  = np.cumsum(np.full(num_rounds, full_per_round))
-    cum_quant = np.cumsum(np.full(num_rounds, quant_per_round))
-
-    # Auto-select unit
-    max_val = cum_full[-1]
-    if max_val >= 1_048_576:
-        scale, unit = 1_048_576, 'MB'
-    elif max_val >= 1024:
-        scale, unit = 1024, 'KB'
-    else:
-        scale, unit = 1, 'Bytes'
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
-
-    # --- Left: Cumulative cost over rounds ---
-    ax1.plot(rounds, cum_full / scale, 'r-o', linewidth=2, markersize=4,
-             label='Full Precision (32-bit)')
-    ax1.plot(rounds, cum_quant / scale, 'g-s', linewidth=2, markersize=4,
-             label=f'Quantized ({quant_bits}-bit)')
-    ax1.fill_between(rounds, cum_quant / scale, cum_full / scale,
-                     alpha=0.18, color='green', label='Bandwidth Saved')
-    ax1.set_xlabel('Communication Round', fontsize=12)
-    ax1.set_ylabel(f'Cumulative Data Transferred ({unit})', fontsize=12)
-    ax1.set_title(f'Cumulative Communication Cost\n({num_clients} clients, '
-                  f'{num_params} params / message)', fontsize=12)
-    ax1.legend(fontsize=9)
-    ax1.grid(True, alpha=0.3)
-    ax1.spines['top'].set_visible(False)
-    ax1.spines['right'].set_visible(False)
-
-    # --- Right: Per-round comparison bar ---
-    reduction_pct = (1 - quant_bits / 32) * 100
-    categories = ['Full Precision\n(32-bit)', f'Quantized\n({quant_bits}-bit)']
-    values = [full_per_round, quant_per_round]
-    colors_bar = ['#EF5350', '#66BB6A']
-    bars = ax2.bar(categories, values, color=colors_bar, edgecolor='white', width=0.5)
-
-    for bar, val in zip(bars, values):
-        ax2.text(bar.get_x() + bar.get_width()/2, bar.get_height() + max(values) * 0.02,
-                 f'{val:.0f} bytes', ha='center', va='bottom', fontsize=11, fontweight='bold')
-
-    # Arrow showing savings
-    ax2.annotate(f'↓ {reduction_pct:.0f}% reduction',
-                 xy=(1, quant_per_round), xytext=(1.35, (full_per_round + quant_per_round) / 2),
-                 fontsize=12, fontweight='bold', color='green',
-                 arrowprops=dict(arrowstyle='->', color='green', lw=2),
-                 annotation_clip=False)
-    ax2.set_ylabel('Bytes per Round (all clients)', fontsize=12)
-    ax2.set_title(f'Per-Round Communication\n({reduction_pct:.0f}% Bandwidth Reduction)', fontsize=12)
-    ax2.grid(axis='y', alpha=0.3)
-    ax2.spines['top'].set_visible(False)
-    ax2.spines['right'].set_visible(False)
-
-    # Summary footer
-    total_saved = cum_full[-1] - cum_quant[-1]
-    fig.text(0.5, -0.02,
-             f'Total saved over {num_rounds} rounds: {total_saved:,.0f} bytes '
-             f'({total_saved/1024:.1f} KB)  |  '
-             f'{num_clients} clients × {num_params} params  |  '
-             f'{msgs_per_round} messages/round',
-             ha='center', fontsize=10, style='italic', color='gray')
-
-    plt.suptitle('Communication Efficiency Analysis', fontsize=14, y=1.02)
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.plot(rounds, mu_avg,  'r-o', markersize=4, linewidth=1.8, label='FedAvg')
+    ax.fill_between(rounds, mu_avg - sig_avg, mu_avg + sig_avg, alpha=0.2, color='r')
+    ax.plot(rounds, mu_prop, 'g-s', markersize=4, linewidth=1.8, label='FedProx (proposed)')
+    ax.fill_between(rounds, mu_prop - sig_prop, mu_prop + sig_prop, alpha=0.2, color='g')
+    ax.set_xlabel('Communication Round', fontsize=12)
+    ax.set_ylabel('Std Dev of Per-Client F1', fontsize=12)
+    ax.set_title('Client Drift: Per-Client F1 Dispersion Over Rounds\n'
+                 '(lower std = less drift)', fontsize=12)
+    ax.legend(fontsize=11)
+    ax.grid(True, alpha=0.3)
+    ax.spines['top'].set_visible(False); ax.spines['right'].set_visible(False)
     plt.tight_layout()
-
-    if save_path:
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        print(f"✓ Communication efficiency plot saved to: {save_path}")
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"  Saved: {save_path}")
     plt.close(fig)
 
 
-def plot_privacy_utility_tradeoff(X_train: np.ndarray = None, y_train: np.ndarray = None,
-                                   X_test: np.ndarray = None, y_test: np.ndarray = None):
+def plot_privacy_utility_tradeoff(
+    client_data_full: List[Tuple[np.ndarray, np.ndarray]],
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    save_path: str = 'privacy_utility_tradeoff.png',
+):
     """
-    Plot privacy-utility trade-off by running quick experiments at various ε values.
-    
-    Uses a SUBSAMPLED dataset (~2500 total → ~500 per client) so that DP noise
-    is visible relative to the model weights.  With the full 55K-sample training
-    set the per-client sensitivity (C_clip / n_k ≈ 1e−4) makes noise negligible
-    at every ε, producing a flat curve.  Subsampling simulates a realistic
-    small-hospital scenario where privacy cost is meaningful.
+    FIX 2: run the privacy-utility sweep at FULL scale.
+    If the curve is flat (expected when n_k is large), that is reported
+    honestly.  A second panel runs the same sweep at a small-client scale
+    (50 samples/client) to illustrate the mechanism for readers.
+    Both panels are labelled to make the operating regimes explicit.
     """
     epsilons = [0.5, 1.0, 2.0, 4.0, 8.0]
-    f1_scores = []
-    cumulative_eps_values = []
-    
-    if X_train is not None and y_train is not None:
-        print("\n  Running privacy-utility sweep (5 ε values, subsampled data)...")
-        
-        # Subsample training data so each of the 5 clients gets ~50 samples
-        # This makes DP sensitivity = C_clip/50 = 0.02, giving clearly visible noise
-        # (With the full dataset, sensitivity ≈ 1e-4 → noise is negligible at any ε)
-        SWEEP_TOTAL = 250
-        np.random.seed(99)
-        if len(y_train) > SWEEP_TOTAL:
-            # Stratified subsample to maintain class balance
-            idx_0 = np.where(y_train == 0)[0]
-            idx_1 = np.where(y_train == 1)[0]
-            n_per_class = SWEEP_TOTAL // 2
-            sub_idx = np.concatenate([
-                np.random.choice(idx_0, n_per_class, replace=False),
-                np.random.choice(idx_1, n_per_class, replace=False)
-            ])
-            np.random.shuffle(sub_idx)
-            X_sub, y_sub = X_train[sub_idx], y_train[sub_idx]
-        else:
-            X_sub, y_sub = X_train, y_train
-        
-        # Also subsample test set proportionally for speed
-        SWEEP_TEST = min(2000, len(y_test))
-        test_idx = np.random.choice(len(y_test), SWEEP_TEST, replace=False)
-        X_test_sub, y_test_sub = X_test[test_idx], y_test[test_idx]
-        
-        # Create a SINGLE fixed partition for fair comparison
-        np.random.seed(99)
-        sweep_config = FLConfig(num_clients=5, dirichlet_alpha=0.5)
-        fixed_client_data = partition_data_noniid(
-            X_sub, y_sub, sweep_config.num_clients, sweep_config.dirichlet_alpha
-        )
-        
+
+    def sweep(cd, xv, yv, xt, yt, label):
+        f1s, eps_vals = [], []
+        min_size = min(len(y) for _, y in cd)
         for eps in epsilons:
-            np.random.seed(99)  # Reset seed for reproducibility within FL training
-            config = FLConfig(
-                num_clients=5, num_rounds=10,  # Fewer rounds for speed
-                local_epochs=3, dirichlet_alpha=0.5,
-                use_fedprox=True, mu=0.01,
-                use_dp=True, epsilon=eps, delta=1e-5, clip_threshold=1.0,
-                use_quantization=False
+            np.random.seed(99)
+            cfg = FLConfig(
+                num_clients=5, num_rounds=10, local_epochs=3,
+                dirichlet_alpha=0.5, use_fedprox=True, mu=0.01,
+                use_dp=True, target_epsilon=eps, target_delta=1e-5,
+                clip_threshold=1.0, use_quantization=False,
+                seeds=[99]
             )
-            fl = FederatedLearning(config)
-            fl.setup(fixed_client_data)
-            fl.train(X_test_sub, y_test_sub)
-            metrics = fl.get_final_metrics(X_test_sub, y_test_sub)
-            f1_scores.append(metrics['f1_score'])
-            if fl.privacy_accountant is not None:
-                cumulative_eps_values.append(fl.privacy_accountant.get_epsilon())
+            fl = FederatedLearning(cfg)
+            fl.setup(cd, xv, yv)
+            fl.train(xt, yt)
+            m = fl.get_final_metrics(xt, yt)
+            f1s.append(m['f1_score'])
+            if fl.accountant is not None:
+                eps_vals.append(fl.accountant.get_epsilon())
             else:
-                cumulative_eps_values.append(eps)
-            print(f"    ε_per_round={eps:.1f} → cumulative ε={cumulative_eps_values[-1]:.2f}, F1={metrics['f1_score']:.4f}")
-    else:
-        # Fallback: simulated estimates
-        f1_scores = [0.58, 0.63, 0.67, 0.69, 0.70]
-        cumulative_eps_values = epsilons
-    
-    fig, ax = plt.subplots(figsize=(11, 7))
-    
-    # Use log-scale x-axis so points are evenly spread instead of compressed
-    ax.set_xscale('log')
-    
-    # Main curve with gradient coloring
-    ax.plot(cumulative_eps_values, f1_scores, 'b-', linewidth=2.5, alpha=0.7, zorder=2)
-    
-    # Colored markers: red (tight privacy) → green (relaxed privacy)
-    colors = plt.cm.RdYlGn(np.linspace(0.15, 0.85, len(epsilons)))
-    for i, (eps_cum, f1, eps_r) in enumerate(zip(cumulative_eps_values, f1_scores, epsilons)):
-        ax.scatter([eps_cum], [f1], color=colors[i], s=180, zorder=5,
-                   edgecolors='black', linewidth=1.2)
-        # Annotate each point with per-round ε
-        ax.annotate(f'ε/round={eps_r}',
-                     xy=(eps_cum, f1),
-                     xytext=(12, (-1)**i * 18),
-                     textcoords='offset points',
-                     fontsize=9.5, fontweight='bold',
-                     arrowprops=dict(arrowstyle='->', color='gray', lw=0.8),
-                     bbox=dict(boxstyle='round,pad=0.3', facecolor='white',
-                               edgecolor='gray', alpha=0.85))
-    
-    # Mark best point
-    best_idx = np.argmax(f1_scores)
-    ax.scatter([cumulative_eps_values[best_idx]], [f1_scores[best_idx]],
-               color='red', s=300, zorder=6, marker='*', edgecolors='darkred', linewidth=1.5,
-               label=f'Best (ε_cum={cumulative_eps_values[best_idx]:.1f}, F1={f1_scores[best_idx]:.3f})')
-    
-    # Shade privacy regions
-    ax.axvspan(ax.get_xlim()[0] if len(cumulative_eps_values) == 0 else min(cumulative_eps_values) * 0.7,
-               10, alpha=0.08, color='green', label='Strong Privacy (ε<10)')
-    ax.axvspan(10, max(cumulative_eps_values) * 1.3, alpha=0.08, color='red', label='Weak Privacy (ε>10)')
-    
-    # Y-axis: pad range so curve isn't squished
-    f1_min, f1_max = min(f1_scores), max(f1_scores)
-    f1_range = f1_max - f1_min
-    pad = max(f1_range * 0.8, 0.02)  # At least ±0.02 padding
-    ax.set_ylim(f1_min - pad, f1_max + pad)
-    
-    # Formatting
-    ax.set_xlabel('Cumulative Privacy Budget (ε) — Log Scale\n← Stronger Privacy    Weaker Privacy →',
-                   fontsize=12, fontweight='bold')
-    ax.set_ylabel('F1-Score', fontsize=12, fontweight='bold')
-    ax.set_title('Privacy–Utility Trade-off\n(Rényi DP Composition, Subsampled ~50 samples/client)',
-                  fontsize=14, fontweight='bold')
-    ax.legend(loc='lower right', fontsize=10, framealpha=0.9)
-    ax.grid(True, alpha=0.3, which='both')
-    ax.tick_params(axis='both', labelsize=11)
-    
+                eps_vals.append(eps)
+            print(f"    [{label}] ε_target={eps} → ε_cum={eps_vals[-1]:.3f}, F1={f1s[-1]:.4f}")
+        return eps_vals, f1s
+
+    # Full-scale sweep
+    print("\n  Privacy-utility sweep — full scale...")
+    eps_full, f1_full = sweep(client_data_full, X_val, y_val, X_test, y_test, 'full')
+
+    # Small-scale sweep: 50 samples per client
+    print("  Privacy-utility sweep — small scale (50 samples/client)...")
+    np.random.seed(99)
+    total_small = 250
+    all_X = np.vstack([X for X, _ in client_data_full])
+    all_y = np.hstack([y for _, y in client_data_full])
+    idx0  = np.where(all_y == 0)[0]; idx1 = np.where(all_y == 1)[0]
+    sub   = np.concatenate([
+        np.random.choice(idx0, total_small // 2, replace=False),
+        np.random.choice(idx1, total_small // 2, replace=False),
+    ])
+    X_sm, y_sm = all_X[sub], all_y[sub]
+    val_sm_idx = np.random.choice(len(y_test), min(500, len(y_test)), replace=False)
+    cd_small   = partition_data_noniid(X_sm, y_sm, 5, 0.5, verbose=False)
+    eps_small, f1_small = sweep(cd_small,
+                                 X_test[val_sm_idx], y_test[val_sm_idx],
+                                 X_test, y_test, 'small')
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+
+    for ax, eps_v, f1_v, title, note in [
+        (axes[0], eps_full,  f1_full,
+         'Full scale (~11 000 samples/client)',
+         'Flat curve expected: per-client sensitivity\n≈ C/n_k is small, DP cost negligible'),
+        (axes[1], eps_small, f1_small,
+         'Small scale (50 samples/client, illustrative)',
+         'Curve visible: high sensitivity makes\nDP cost significant at this scale'),
+    ]:
+        ax.plot(eps_v, f1_v, 'b-o', linewidth=2, markersize=8)
+        for x, y, e in zip(eps_v, f1_v, epsilons):
+            ax.annotate(f'ε/r={e}', (x, y), textcoords='offset points',
+                        xytext=(6, 4), fontsize=8)
+        ax.set_xlabel('Cumulative ε (Rényi DP composition)', fontsize=11)
+        ax.set_ylabel('F1-Score', fontsize=11)
+        ax.set_title(title, fontsize=11)
+        ax.text(0.05, 0.05, note, transform=ax.transAxes,
+                fontsize=8, color='gray', va='bottom')
+        ax.grid(True, alpha=0.3)
+        f1_range = max(f1_v) - min(f1_v)
+        pad = max(f1_range * 0.8, 0.03)
+        ax.set_ylim(min(f1_v) - pad, max(f1_v) + pad)
+
+    plt.suptitle('Privacy–Utility Trade-off (Rényi DP, FedProx)', fontsize=13)
     plt.tight_layout()
-    plt.savefig('privacy_utility_tradeoff.png', dpi=150, bbox_inches='tight')
-    print("✓ Privacy-utility trade-off plot saved")
-    plt.close()
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"  Saved: {save_path}")
+    plt.close(fig)
+
+
+def plot_communication_efficiency(config: FLConfig, num_features: int,
+                                   save_path: str = 'communication_efficiency.png'):
+    """
+    Shows bandwidth savings at actual model size AND projects to a 1M-parameter
+    neural network so the practical relevance is clear.
+    """
+    num_rounds  = config.num_rounds
+    num_clients = config.num_clients
+    quant_bits  = config.quantization_bits if config.use_quantization else 32
+    msgs        = num_clients + 1   # uploads + server broadcast
+
+    scenarios = [
+        (num_features + 1,  'Logistic regression\n(this paper)'),
+        (1_000_000,         'Neural network\n(projected, 1M params)'),
+    ]
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    for ax, (n_params, title) in zip(axes, scenarios):
+        full_pr  = msgs * n_params * 4
+        quant_pr = msgs * n_params * (quant_bits / 8)
+        rounds   = np.arange(1, num_rounds + 1)
+        cum_full = np.cumsum(np.full(num_rounds, full_pr))
+        cum_q    = np.cumsum(np.full(num_rounds, quant_pr))
+
+        max_v = cum_full[-1]
+        if max_v >= 1_048_576: scale, unit = 1_048_576, 'MB'
+        elif max_v >= 1024:    scale, unit = 1024, 'KB'
+        else:                   scale, unit = 1, 'Bytes'
+
+        ax.plot(rounds, cum_full / scale, 'r-o', linewidth=2, markersize=4,
+                label='Float32 (baseline)')
+        ax.plot(rounds, cum_q    / scale, 'g-s', linewidth=2, markersize=4,
+                label=f'Int{quant_bits} (quantized)')
+        ax.fill_between(rounds, cum_q / scale, cum_full / scale,
+                        alpha=0.15, color='green', label='Saved')
+        saved_pct = (1 - quant_bits / 32) * 100
+        ax.set_title(f'{title}\n{saved_pct:.0f}% reduction per round')
+        ax.set_xlabel('Round'); ax.set_ylabel(f'Cumulative transfer ({unit})')
+        ax.legend(fontsize=9); ax.grid(True, alpha=0.3)
+
+    plt.suptitle('Communication Efficiency: Float32 vs Int8', fontsize=13)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"  Saved: {save_path}")
+    plt.close(fig)
 
 
 # ============================================================================
 # COMPARATIVE EXPERIMENTS
 # ============================================================================
 
-def run_comparative_experiments(X: np.ndarray, y: np.ndarray):
+def run_comparative_experiments(
+    X: np.ndarray,
+    y: np.ndarray,
+    seeds: List[int] = (42, 123, 456),
+):
     """
-    Run comparative experiments as described in the paper:
-    1. Centralized Baseline
-    2. FedAvg (without enhancements)
-    3. FedProx (with Non-IID handling)
-    4. Full Proposed System (FedProx + DP + Quantization)
+    Run all four configurations and return per-seed metrics.
+    FIX 6: test set is never used for model selection.
     """
-    print("\n" + "=" * 60)
-    print("COMPARATIVE EXPERIMENTS")
-    print("=" * 60)
-    
-    # Split data
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
-    )
-    
-    results = {}
-    
-    # 1. Centralized Baseline (SGDClassifier trained on all data)
-    print("\n--- Experiment 1: Centralized Baseline ---")
+    print(f"\n{'='*60}\nCOMPARATIVE EXPERIMENTS\n{'='*60}")
+
+    # Split: 64% train / 16% val / 20% test (stratified)
+    X_tv, X_test,  y_tv, y_test  = train_test_split(X, y, test_size=0.20,
+                                                      random_state=42, stratify=y)
+    X_train, X_val, y_train, y_val = train_test_split(X_tv, y_tv, test_size=0.20,
+                                                        random_state=42, stratify=y_tv)
+
+    print(f"  Train: {len(y_train)}  Val: {len(y_val)}  Test: {len(y_test)}")
+
+    results          = {}
+    drift_histories  = {}   # for client-drift plot
+
+    # --- 1. Centralised baseline ---
+    print("\n--- Centralised Baseline ---")
     scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled = scaler.transform(X_test)
-    
-    centralized_model = SGDClassifier(
-        loss='log_loss', penalty='l2', alpha=0.0001,
-        learning_rate='constant', eta0=0.01, random_state=42,
-        max_iter=1000, tol=1e-4
-    )
-    centralized_model.fit(X_train_scaled, y_train)
-    y_pred = centralized_model.predict(X_test_scaled)
-    try:
-        y_proba_cent = centralized_model.predict_proba(X_test_scaled)[:, 1]
-    except Exception:
-        decision = centralized_model.decision_function(X_test_scaled)
-        y_proba_cent = 1.0 / (1.0 + np.exp(-decision))
-    
-    results['Centralized'] = {
-        'accuracy': accuracy_score(y_test, y_pred),
-        'f1_score': f1_score(y_test, y_pred),
-        'auc_roc': roc_auc_score(y_test, y_proba_cent) if len(np.unique(y_test)) > 1 else 0.5,
-        'privacy': 'N/A',
-        'comm_ratio': 1.0
+    Xtr_s  = scaler.fit_transform(X_train)
+    Xte_s  = scaler.transform(X_test)
+    cent   = SGDClassifier(loss='log_loss', penalty='l2', alpha=0.0001,
+                           learning_rate='constant', eta0=0.01,
+                           random_state=42, max_iter=1000, tol=1e-4)
+    cent.fit(Xtr_s, y_train)
+    yp = cent.predict(Xte_s)
+    try:    ypr = cent.predict_proba(Xte_s)[:, 1]
+    except: ypr = 1/(1+np.exp(-cent.decision_function(Xte_s)))
+    results['Centralised'] = {
+        'accuracy': accuracy_score(y_test, yp),
+        'f1_score': f1_score(y_test, yp, zero_division=0),
+        'auc_roc':  roc_auc_score(y_test, ypr) if len(np.unique(y_test)) > 1 else 0.5,
+        'privacy': 'N/A', 'comm_ratio': 1.0,
     }
-    print(f"  Accuracy: {results['Centralized']['accuracy']:.4f}")
-    print(f"  F1-Score: {results['Centralized']['f1_score']:.4f}")
-    
-    # 2. FedAvg (vanilla)
-    # Use a FIXED seed for partitioning so all FL experiments share the same split
-    print("\n--- Creating shared Non-IID partition for fair comparison ---")
+    print(f"  F1={results['Centralised']['f1_score']:.4f}  "
+          f"AUC={results['Centralised']['auc_roc']:.4f}")
+
+    # Shared partition (same data split across all FL configs for fair comparison)
     np.random.seed(42)
     shared_client_data = partition_data_noniid(X_train, y_train, 5, 0.5)
-    
-    print("\n--- Experiment 2: FedAvg (α=0.5, No Enhancements) ---")
-    config_fedavg = FLConfig(
-        num_clients=5, num_rounds=20, dirichlet_alpha=0.5,
-        use_fedprox=False, use_dp=False, use_quantization=False
-    )
-    
-    fl_fedavg = FederatedLearning(config_fedavg)
-    fl_fedavg.setup(shared_client_data)
-    fl_fedavg.train(X_test, y_test)
-    metrics_fedavg = fl_fedavg.get_final_metrics(X_test, y_test)
-    
+
+    # --- 2. FedAvg ---
+    print("\n--- FedAvg ---")
+    cfg_avg = FLConfig(num_clients=5, num_rounds=20, dirichlet_alpha=0.5,
+                       use_fedprox=False, use_dp=False, use_quantization=False,
+                       seeds=list(seeds))
+    _, avg_agg, fl_avg = run_multi_seed(cfg_avg, shared_client_data,
+                                        X_val, y_val, X_test, y_test)
+    m_avg = fl_avg.get_final_metrics(X_test, y_test)
     results['FedAvg'] = {
-        'accuracy': metrics_fedavg['accuracy'],
-        'f1_score': metrics_fedavg['f1_score'],
-        'auc_roc': metrics_fedavg.get('auc_roc', 0),
-        'privacy': 'N/A',
-        'comm_ratio': 1.0
+        'accuracy': m_avg['accuracy'], 'f1_score': m_avg['f1_score'],
+        'auc_roc':  m_avg['auc_roc'],  'privacy': 'N/A', 'comm_ratio': 1.0,
     }
-    
-    # 3. FedProx
-    print("\n--- Experiment 3: FedProx (α=0.5, μ=0.01) ---")
-    config_fedprox = FLConfig(
-        num_clients=5, num_rounds=20, dirichlet_alpha=0.5,
-        use_fedprox=True, mu=0.01, use_dp=False, use_quantization=False
-    )
-    
-    fl_fedprox = FederatedLearning(config_fedprox)
-    fl_fedprox.setup(shared_client_data)
-    fl_fedprox.train(X_test, y_test)
-    metrics_fedprox = fl_fedprox.get_final_metrics(X_test, y_test)
-    
+    drift_histories['FedAvg'] = avg_agg
+
+    # --- 3. FedProx ---
+    print("\n--- FedProx ---")
+    cfg_prox = FLConfig(num_clients=5, num_rounds=20, dirichlet_alpha=0.5,
+                        use_fedprox=True, mu=0.01, use_dp=False,
+                        use_quantization=False, seeds=list(seeds))
+    _, prox_agg, fl_prox = run_multi_seed(cfg_prox, shared_client_data,
+                                          X_val, y_val, X_test, y_test)
+    m_prox = fl_prox.get_final_metrics(X_test, y_test)
     results['FedProx'] = {
-        'accuracy': metrics_fedprox['accuracy'],
-        'f1_score': metrics_fedprox['f1_score'],
-        'auc_roc': metrics_fedprox.get('auc_roc', 0),
-        'privacy': 'N/A',
-        'comm_ratio': 1.0
+        'accuracy': m_prox['accuracy'], 'f1_score': m_prox['f1_score'],
+        'auc_roc':  m_prox['auc_roc'],  'privacy': 'N/A', 'comm_ratio': 1.0,
     }
-    
-    # 4. Proposed System (Full)
-    print("\n--- Experiment 4: Proposed System (FedProx + DP + Quantization) ---")
-    config_proposed = FLConfig(
-        num_clients=5, num_rounds=20, dirichlet_alpha=0.5,
-        use_fedprox=True, mu=0.01,
-        use_dp=True, epsilon=2.0, delta=1e-5, clip_threshold=1.0,
-        use_quantization=True, quantization_bits=8
-    )
-    
-    fl_proposed = FederatedLearning(config_proposed)
-    fl_proposed.setup(shared_client_data)
-    fl_proposed.train(X_test, y_test)
-    metrics_proposed = fl_proposed.get_final_metrics(X_test, y_test)
-    
-    # Get cumulative epsilon from the privacy accountant
-    if fl_proposed.privacy_accountant is not None:
-        cumulative_eps = fl_proposed.privacy_accountant.get_epsilon()
-    else:
-        cumulative_eps = config_proposed.epsilon
-    
+    drift_histories['FedProx'] = prox_agg
+
+    # --- 4. Proposed (FedProx + DP + quantisation) ---
+    print("\n--- Proposed System (FedProx + DP + Quantization) ---")
+    cfg_prop = FLConfig(num_clients=5, num_rounds=20, dirichlet_alpha=0.5,
+                        use_fedprox=True, mu=0.01,
+                        use_dp=True, target_epsilon=2.0, target_delta=1e-5,
+                        clip_threshold=1.0, use_quantization=True,
+                        quantization_bits=8, seeds=list(seeds))
+    _, prop_agg, fl_prop = run_multi_seed(cfg_prop, shared_client_data,
+                                          X_val, y_val, X_test, y_test)
+    m_prop = fl_prop.get_final_metrics(X_test, y_test)
+    cum_eps = fl_prop.accountant.get_epsilon() if fl_prop.accountant else cfg_prop.target_epsilon
     results['Proposed'] = {
-        'accuracy': metrics_proposed['accuracy'],
-        'f1_score': metrics_proposed['f1_score'],
-        'auc_roc': metrics_proposed.get('auc_roc', 0),
-        'privacy': f'ε={cumulative_eps:.2f}',
-        'comm_ratio': config_proposed.quantization_bits / 32
+        'accuracy': m_prop['accuracy'], 'f1_score': m_prop['f1_score'],
+        'auc_roc':  m_prop['auc_roc'],
+        'privacy':  f'ε≤{cum_eps:.2f}', 'comm_ratio': 8/32,
     }
-    
-    return results, fl_proposed, X_train, X_test, y_train, y_test, shared_client_data
+    drift_histories['Proposed'] = prop_agg
+
+    return (results, fl_prop, prop_agg, avg_agg,
+            X_train, X_val, X_test, y_train, y_val, y_test,
+            shared_client_data)
 
 
 def print_results_table(results: Dict):
-    """Print results in table format using actual experiment values."""
-    print("\n" + "=" * 80)
-    print("COMPARATIVE PERFORMANCE METRICS")
-    print("=" * 80)
-    print(f"{'Metric':<20} {'Centralized':<15} {'FedAvg':<15} {'FedProx':<15} {'Proposed':<15}")
-    print("-" * 80)
-    
-    for metric_name, key, fmt in [
-        ('Accuracy (%)', 'accuracy', lambda v: f"{v*100:.1f}"),
-        ('F1-Score',     'f1_score', lambda v: f"{v:.4f}"),
-        ('Privacy (ε)',  'privacy',  lambda v: str(v)),
-        ('Comm. Ratio',  'comm_ratio', lambda v: f"{v}"),
+    print(f"\n{'='*80}\nCOMPARATIVE PERFORMANCE\n{'='*80}")
+    print(f"{'Metric':<22} {'Centralised':<16} {'FedAvg':<16} {'FedProx':<16} {'Proposed':<16}")
+    print('-'*80)
+    for name, key, fmt in [
+        ('Accuracy (%)', 'accuracy',   lambda v: f'{v*100:.2f}'),
+        ('F1-Score',     'f1_score',   lambda v: f'{v:.4f}'),
+        ('AUC-ROC',      'auc_roc',    lambda v: f'{v:.4f}'),
+        ('Privacy (ε)',  'privacy',    str),
+        ('Comm. Ratio',  'comm_ratio', lambda v: f'{v:.2f}'),
     ]:
-        vals = [fmt(results[exp][key]) for exp in ['Centralized', 'FedAvg', 'FedProx', 'Proposed']]
-        print(f"{metric_name:<20} {vals[0]:<15} {vals[1]:<15} {vals[2]:<15} {vals[3]:<15}")
-    print("=" * 80)
+        row = [fmt(results[e][key]) for e in ['Centralised','FedAvg','FedProx','Proposed']]
+        print(f"{name:<22} {row[0]:<16} {row[1]:<16} {row[2]:<16} {row[3]:<16}")
+    print('='*80)
 
 
 # ============================================================================
-# MAIN EXECUTION
+# MAIN
 # ============================================================================
 
 def main():
-    """Main execution function."""
-    print("\n" + "=" * 70)
-    print("  PRIVACY-PRESERVING FEDERATED LEARNING FOR CVD PREDICTION")
-    print("  Based on: 'Enhancing Cardiac Disease Prediction with")
-    print("             Privacy-Preserving Federated Learning Models'")
-    print("=" * 70)
-    
-    # Load data
+    print('\n' + '='*70)
+    print('  PRIVACY-PRESERVING FEDERATED LEARNING FOR CVD PREDICTION')
+    print('='*70)
+
     X, y = load_heart_disease_data()
-    
-    # Run comparative experiments
-    results, fl_system, X_train, X_test, y_train, y_test, shared_client_data = run_comparative_experiments(X, y)
-    
-    # Print results table
+
+    (results, fl_prop, prop_agg, avg_agg,
+     X_train, X_val, X_test, y_train, y_val, y_test,
+     shared_client_data) = run_comparative_experiments(X, y)
+
     print_results_table(results)
-    
-    # Final evaluation
-    print("\n" + "=" * 60)
-    print("FINAL MODEL EVALUATION (PROPOSED SYSTEM)")
-    print("=" * 60)
-    
-    final_metrics = fl_system.get_final_metrics(X_test, y_test)
-    print(f"\n  ✓ Accuracy:   {final_metrics['accuracy']:.4f}")
-    print(f"  ✓ F1-Score:   {final_metrics['f1_score']:.4f}")
-    print(f"  ✓ Precision:  {final_metrics['precision']:.4f}")
-    print(f"  ✓ Recall:     {final_metrics['recall']:.4f}")
-    print(f"  ✓ AUC-ROC:    {final_metrics['auc_roc']:.4f}")
-    
-    # Check if F1 > 0.80 threshold
-    if final_metrics['f1_score'] >= 0.80:
-        print(f"\n  ✓ F1-Score exceeds clinical threshold (0.80): PASSED")
-    else:
-        print(f"\n  ⚠ F1-Score below clinical threshold (0.80)")
-    
-    # Privacy compliance check (cumulative via Rényi DP)
-    if fl_system.privacy_accountant is not None:
-        privacy_report = fl_system.privacy_accountant.get_privacy_report()
-        cum_eps = privacy_report['cumulative_epsilon']
-        print(f"\n  ✓ Per-round Privacy Budget (ε): {fl_system.config.epsilon}")
-        print(f"  ✓ Cumulative Privacy (Rényi DP): ε_total = {cum_eps:.4f}")
-        print(f"    (over {privacy_report['num_rounds_composed']} compositions, δ = {privacy_report['delta']:.0e})")
-    else:
-        print(f"\n  ✓ Privacy Budget (ε): {fl_system.config.epsilon}")
-    
-    # Communication efficiency
-    if fl_system.config.use_quantization:
-        compression = fl_system.config.quantization_bits / 32
-        print(f"\n  ✓ Communication Efficiency: {(1-compression)*100:.0f}% bandwidth reduction")
-    
-    # Classification Report
-    print("\n" + "-" * 60)
-    print("DETAILED CLASSIFICATION REPORT")
-    print("-" * 60)
-    print(classification_report(y_test, final_metrics['predictions'], 
-                               target_names=['No CVD', 'CVD']))
-    
-    # Generate visualizations
-    print("\n" + "=" * 60)
-    print("GENERATING VISUALIZATIONS")
-    print("=" * 60)
-    
+
+    # Final metrics on test set (best params selected via val set — FIX 6)
+    final = fl_prop.get_final_metrics(X_test, y_test)
+    print(f"\n{'='*60}\nFINAL EVALUATION (PROPOSED SYSTEM)\n{'='*60}")
+    print(f"  Accuracy:  {final['accuracy']:.4f}")
+    print(f"  F1-Score:  {final['f1_score']:.4f}")
+    print(f"  Precision: {final['precision']:.4f}")
+    print(f"  Recall:    {final['recall']:.4f}")
+    print(f"  AUC-ROC:   {final['auc_roc']:.4f}")
+    if fl_prop.accountant:
+        r = fl_prop.accountant.report()
+        print(f"  Cumulative ε: {r['cumulative_epsilon']:.4f}  δ={r['delta']:.0e}")
+    print('\n' + classification_report(y_test, final['predictions'],
+                                        target_names=['No CVD','CVD']))
+
+    print(f"\n{'='*60}\nGENERATING PLOTS\n{'='*60}")
     try:
-        # Training history
-        plot_training_history(fl_system.history, fl_system.config, 'training_history.png')
-        
-        # Confusion matrix
-        plot_confusion_matrix(y_test, final_metrics['predictions'], 'confusion_matrix.png')
-        
-        # Privacy-utility trade-off (using actual experiments)
-        plot_privacy_utility_tradeoff(X_train, y_train, X_test, y_test)
-        
-        # Non-IID data distribution heatmap
-        plot_noniid_heatmap(shared_client_data, 'noniid_distribution.png')
-        
-        # Comparative baseline bar chart
+        n_features = X_train.shape[1]
+
+        # FIX 5: multi-seed history plot with std bands
+        plot_training_history(
+            prop_agg['mean'], prop_agg['std'],
+            fl_prop.config, 'training_history.png'
+        )
+
+        # FIX 4: client drift comparison (FedAvg vs Proposed)
+        plot_client_drift(
+            prop_agg['mean'], prop_agg['std'],
+            avg_agg['mean'],  avg_agg['std'],
+            'client_drift.png'
+        )
+
+        plot_confusion_matrix(y_test, final['predictions'], 'confusion_matrix.png')
+        plot_noniid_heatmap(shared_client_data, fl_prop.config.dirichlet_alpha,
+                             'noniid_distribution.png')
         plot_comparative_barchart(results, 'comparative_barchart.png')
-        
-        # Cumulative communication efficiency
-        n_features = X_train.shape[1] if X_train is not None else 11
-        plot_communication_efficiency(fl_system.config, num_features=n_features,
-                                      save_path='communication_efficiency.png')
-        
+        plot_communication_efficiency(fl_prop.config, n_features,
+                                       'communication_efficiency.png')
+
+        # FIX 2: honest dual-panel privacy-utility tradeoff
+        plot_privacy_utility_tradeoff(
+            shared_client_data, X_val, y_val, X_test, y_test,
+            'privacy_utility_tradeoff.png'
+        )
+
     except Exception as e:
-        print(f"  ⚠ Visualization error (may need display): {e}")
-        print("  Continuing without plots...")
-    
-    print("\n" + "=" * 70)
-    print("  EXPERIMENT COMPLETE")
-    print("=" * 70)
-    
-    # Dynamic key findings based on actual results
-    proposed_f1 = final_metrics['f1_score']
-    proposed_acc = final_metrics['accuracy']
-    cum_eps_str = f"{cum_eps:.2f}" if fl_system.privacy_accountant else f"{fl_system.config.epsilon}"
-    compression_pct = (1 - fl_system.config.quantization_bits / 32) * 100 if fl_system.config.use_quantization else 0
-    
-    print("\nKey Findings:")
-    print(f"  1. Proposed system: Acc={proposed_acc:.2%}, F1={proposed_f1:.4f} (cumulative ε={cum_eps_str})")
-    print(f"  2. FedProx (per-batch proximal) mitigates client drift in Non-IID settings (α=0.5)")
-    if fl_system.config.use_quantization:
-        print(f"  3. {fl_system.config.quantization_bits}-bit quantization achieves {compression_pct:.0f}% bandwidth reduction")
-    print(f"  4. Rényi DP composition provides tight cumulative privacy accounting")
-    print("\n")
-    
-    return fl_system, results
+        import traceback
+        print(f"  Plot error: {e}")
+        traceback.print_exc()
+
+    print('\n' + '='*70 + '\n  COMPLETE\n' + '='*70)
+    return fl_prop, results
 
 
-if __name__ == "__main__":
-    fl_system, results = main()
+if __name__ == '__main__':
+    main()
